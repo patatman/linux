@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,t6020-sleep.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T6020 system sleep controls
+
+description: |
+  The registers a kernel running directly at EL2 on the M2 Pro (T6020) writes
+  to enter and return from suspend-to-RAM: the MPMGR_AON S2R timer commit word,
+  the PMGR power-state blocks (main, east, mini/AON, gfx), the CPM power-gate
+  block, the CPU-start block, the SoC cluster control words, the AON watchdog,
+  the AP wake-enable block, nub-spmi0 (and optionally nub-spmi1), the ClkGen-SOC
+  park words, the PLL-off control word, and the mini-PMGR AFR guard register.
+  They belong to several hardware blocks shared with other drivers, so the
+  driver does not claim them.
+
+properties:
+  compatible:
+    const: apple,t6020-sleep
+
+  reg:
+    minItems: 14
+    maxItems: 15
+
+  reg-names:
+    minItems: 14
+    items:
+      - const: commit
+      - const: ps
+      - const: ps-east
+      - const: ps-mini
+      - const: ps-gfx
+      - const: pwrgate
+      - const: cpu-start
+      - const: cluster
+      - const: wdt
+      - const: wake
+      - const: spmi
+      - const: clkgen
+      - const: plloff
+      - const: mini-cfg
+      - const: spmi1
+
+  apple,wake-enable:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      The wake source IDs left enabled across suspend-to-RAM (from the ADT's
+      pmgr ap-wake-sources). Every other valid source is masked.
+
+  apple,pinctrl:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The pin controller whose pins a deep sleep resets. Its pins are saved
+      before a sleep and restored after it.
+
+  apple,pinctrl-skip-pins:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Pins of that controller to leave alone across a sleep.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - apple,wake-enable
+
+additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        sleep-controller@29e5c4000 {
+            compatible = "apple,t6020-sleep";
+            reg = <0x2 0x9e5c4000 0x0 0x4>,
+                  <0x2 0x8e080000 0x0 0x4000>,
+                  <0x2 0x90280000 0x0 0xc000>,
+                  <0x2 0x9e280000 0x0 0x4000>,
+                  <0x4 0x04e80000 0x0 0x4000>,
+                  <0x2 0x8e08c000 0x0 0x100>,
+                  <0x2 0x8e0a8000 0x0 0x18>,
+                  <0x2 0x8e088000 0x0 0x40>,
+                  <0x2 0x9e2c4000 0x0 0x100>,
+                  <0x2 0x9e004000 0x0 0x100>,
+                  <0x2 0x9e114000 0x0 0x100>,
+                  <0x2 0x8e038000 0x0 0x200>,
+                  <0x2 0x8e224000 0x0 0x4>,
+                  <0x2 0x9e2cd010 0x0 0x4>,
+                  <0x2 0x9e154000 0x0 0x100>;
+            reg-names = "commit", "ps", "ps-east", "ps-mini", "ps-gfx",
+                        "pwrgate", "cpu-start", "cluster", "wdt", "wake",
+                        "spmi", "clkgen", "plloff", "mini-cfg", "spmi1";
+            apple,wake-enable = <12 14 26 27 40 43 49 50 51 52 54 85 90
+                                 126 127 128 129 130 131 132 133 223>;
+        };
+    };

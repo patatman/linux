@@ -52,6 +52,15 @@
 	firmware-name = "apple/tpmtfw-j414s.bin";
 };
 
+/*
+ * ADT pmgr ap-wake-sources for J414s. Kept disabled with the untested T6020
+ * sleep profile; a test boot sets status = "okay" here.
+ */
+&t6020_sleep {
+	apple,wake-enable = <12 14 26 27 40 43 49 50 51 52 54 85 90
+			     126 127 128 129 130 131 132 133 223>;
+};
+
 #include "t6020-peripherals.dtsi"
 
 #include "t6020-j414s-peripherals.dtsi"

@@ -15,6 +15,38 @@
 
 / {
 	compatible = "apple,t6020", "apple,arm-platform";
+
+	soc {
+		/*
+		 * Shared sleep registers across PMGR, CPU-start, cluster, WDT,
+		 * wake, SPMI and ClkGen blocks. Untested, so disabled by default:
+		 * an available node also hooks pmp-export's commit stop.
+		 */
+		t6020_sleep: sleep-controller@29e5c4000 {
+			compatible = "apple,t6020-sleep";
+			reg = <0x2 0x9e5c4000 0x0 0x4>,
+			      <0x2 0x8e080000 0x0 0x4000>,
+			      <0x2 0x90280000 0x0 0xc000>,
+			      <0x2 0x9e280000 0x0 0x4000>,
+			      <0x4 0x04e80000 0x0 0x4000>,
+			      <0x2 0x8e08c000 0x0 0x100>,
+			      <0x2 0x8e0a8000 0x0 0x18>,
+			      <0x2 0x8e088000 0x0 0x40>,
+			      <0x2 0x9e2c4000 0x0 0x100>,
+			      <0x2 0x9e004000 0x0 0x100>,
+			      <0x2 0x9e114000 0x0 0x100>,
+			      <0x2 0x8e038000 0x0 0x200>,
+			      <0x2 0x8e224000 0x0 0x4>,
+			      <0x2 0x9e2cd010 0x0 0x4>,
+			      <0x2 0x9e154000 0x0 0x100>;
+			reg-names = "commit", "ps", "ps-east", "ps-mini", "ps-gfx",
+				    "pwrgate", "cpu-start", "cluster", "wdt", "wake",
+				    "spmi", "clkgen", "plloff", "mini-cfg", "spmi1";
+			apple,pinctrl = <&pinctrl_ap>;
+			apple,pinctrl-skip-pins = <130 131 135>;
+			status = "disabled";
+		};
+	};
 };
 
 /delete-node/ &pmgr_south;
