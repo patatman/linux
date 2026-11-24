@@ -68,6 +68,7 @@
 
 #define APPLE_ANS_BOOT_STATUS	 0x1300
 #define APPLE_ANS_BOOT_STATUS_OK 0xde71ce55
+#define APPLE_ANS_SART_POWER 0x13e8
 
 #define APPLE_ANS_LINEAR_SQ_CTRL 0x24908
 #define APPLE_ANS_LINEAR_SQ_EN	 BIT(0)
@@ -268,6 +269,11 @@ struct apple_nvme {
 	bool recover_to_live;
 	bool suspended;
 	bool final_shutdown;
+	/* Pre-M4 firmware-driven deep sleep (S2R) recovery state */
+	bool s2r_force_cold;
+	bool s2r_cold;
+	bool s2r_idle_kept;
+	u32 sart_power_boot;
 	/* This suspend is firmware-driven: ANS will lose power at its end. */
 	bool sleep_stop;
 	bool sleep_idled;
@@ -1899,6 +1905,18 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 	}
 
 	/*
+	 * After a firmware-driven deep sleep on pre-M4 SoCs the SoC lost power,
+	 * so whatever CPU_CONTROL reads back, ANS is not running the session
+	 * suspended earlier. Force a cold restart through reset, RTKit reinit,
+	 * SART power-register restore, RUN and boot.
+	 */
+	if (anv->s2r_force_cold && !anv->hw->needs_ioq_registers) {
+		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+		anv->s2r_force_cold = false;
+		anv->s2r_cold = true;
+	}
+
+	/*
 	 * Only do the soft-reset if the CPU is not running, which means either we
 	 * or the previous stage shut it down cleanly.
 	 */
@@ -1925,7 +1943,12 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		if (ret)
 			goto out;
 
-		ret = apple_rtkit_reinit(anv->rtk);
+		if (anv->s2r_idle_kept) {
+			anv->s2r_idle_kept = false;
+			ret = apple_rtkit_reinit_keep(anv->rtk);
+		} else {
+			ret = apple_rtkit_reinit(anv->rtk);
+		}
 		if (ret)
 			goto out;
 
@@ -1933,10 +1956,24 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		if (ret)
 			goto out;
 
+		if (anv->s2r_cold) {
+			u32 sp = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
+
+			if (anv->sart_power_boot && sp != anv->sart_power_boot)
+				writel(anv->sart_power_boot,
+				       anv->mmio_nvme + APPLE_ANS_SART_POWER);
+			/* Cold ANS boot from flash after a power cut can exceed 1 s. */
+			apple_rtkit_set_handshake_timeout(anv->rtk, 25000);
+		}
+
 		writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
 		       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 
 		ret = apple_rtkit_boot(anv->rtk);
+		if (anv->s2r_cold) {
+			apple_rtkit_set_handshake_timeout(anv->rtk, 0);
+			anv->s2r_cold = false;
+		}
 	} else {
 		ret = apple_rtkit_wake(anv->rtk);
 	}
@@ -2198,6 +2235,9 @@ rtkit_ready:
 	if (phase_locked)
 		mutex_unlock(&anv->disable_lock);
 	nvme_start_ctrl(&anv->ctrl);
+
+	if (!anv->sart_power_boot && !anv->hw->needs_ioq_registers)
+		anv->sart_power_boot = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
 
 	dev_dbg(anv->dev, "ANS boot and NVMe init completed.");
 	return;
@@ -3111,6 +3151,10 @@ static int apple_nvme_resume(struct device *dev)
 		WRITE_ONCE(anv->suspended, false);
 		return nvme_try_sched_reset(&anv->ctrl);
 	}
+	if (pm_resume_via_firmware())
+		anv->s2r_force_cold = true;
+	else
+		anv->s2r_idle_kept = false;
 	return nvme_reset_ctrl(&anv->ctrl);
 }
 
@@ -3271,7 +3315,19 @@ static int apple_nvme_suspend(struct device *dev)
 	}
 
 	if (apple_rtkit_is_running(anv->rtk)) {
-		ret = apple_rtkit_shutdown(anv->rtk);
+		if (pm_suspend_via_firmware()) {
+			/*
+			 * Idle ANS and keep its RTKit shared buffers intact so
+			 * it can resume cleanly after the SoC power cut.
+			 */
+			ret = apple_rtkit_idle(anv->rtk);
+			if (!ret) {
+				apple_rtkit_detach_keep(anv->rtk);
+				anv->s2r_idle_kept = true;
+			}
+		} else {
+			ret = apple_rtkit_shutdown(anv->rtk);
+		}
 
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 	}
