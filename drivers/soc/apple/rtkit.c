@@ -2565,6 +2565,56 @@ int apple_rtkit_port_restart(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_port_restart);
 
+/*
+ * Like apple_rtkit_reinit(), but for a co-processor that was idled for a
+ * firmware-driven deep sleep and resumes with its previously mapped shared
+ * buffers intact: only the mailbox, endpoint bitmap and power handshake reset.
+ */
+int apple_rtkit_reinit_keep(struct apple_rtkit *rtk)
+{
+	unsigned long flags;
+	int ret;
+
+	apple_rtkit_detach_rx(rtk);
+	flush_workqueue(rtk->wq);
+
+	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
+	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
+
+	reinit_completion(&rtk->epmap_completion);
+	reinit_completion(&rtk->iop_pwr_ack_completion);
+	reinit_completion(&rtk->ap_pwr_ack_completion);
+
+	rtk->crashed = false;
+	rtk->warm_restart = false;
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_OFF;
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_OFF;
+	kfifo_reset(&rtk->sync_ack_fifo);
+
+	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
+	WRITE_ONCE(rtk->shutting_down, false);
+	rtk->mbox->rx = apple_rtkit_rx;
+	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
+
+	ret = apple_mbox_start(rtk->mbox);
+	if (ret) {
+		apple_rtkit_detach_rx(rtk);
+		flush_workqueue(rtk->wq);
+	} else {
+		apple_mbox_set_recv_enabled(rtk->mbox, true);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_reinit_keep);
+
+/* Stop receiving messages from an idled co-processor while keeping its buffers. */
+void apple_rtkit_detach_keep(struct apple_rtkit *rtk)
+{
+	apple_rtkit_detach_rx(rtk);
+	flush_workqueue(rtk->wq);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_detach_keep);
+
 /* Everything of a firmware session but the mailbox hardware. */
 static void apple_rtkit_reset_session(struct apple_rtkit *rtk)
 {

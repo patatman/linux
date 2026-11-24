@@ -467,6 +467,8 @@ int apple_rtkit_port_on(struct apple_rtkit *rtk, unsigned int timeout_ms);
 int apple_rtkit_port_handshake(struct apple_rtkit *rtk, unsigned int timeout_ms);
 int apple_rtkit_port_idle(struct apple_rtkit *rtk, unsigned int timeout_ms);
 int apple_rtkit_port_restart(struct apple_rtkit *rtk);
+int apple_rtkit_reinit_keep(struct apple_rtkit *rtk);
+void apple_rtkit_detach_keep(struct apple_rtkit *rtk);
 
 /* apple_rtkit_idle(), calling @after_ap between the AP's idle and the IOP's. */
 int apple_rtkit_idle_with(struct apple_rtkit *rtk, void (*after_ap)(void *data), void *data);
