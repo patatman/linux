@@ -412,9 +412,15 @@ out:
 	return ret;
 }
 
+static void t6020_sleep_note(struct apple_sleep *c, u8 off, u8 val)
+{
+	if (off < 4)
+		t6020_pmu_spmi_write(t6020_sleep, T6020_PMU_CRUMB_REG + off, &val, 1);
+}
+
 static void t6020_crumb(struct t6020_sleep *t, u8 stage)
 {
-	t6020_pmu_spmi_write(t, T6020_PMU_CRUMB_REG, &stage, 1);
+	t6020_pmu_spmi_write(t, T6020_PMU_CRUMB_REG + 1, &stage, 1);
 }
 
 static int t6020_sleep_map_regs(struct apple_sleep *c)
@@ -547,6 +553,9 @@ static int t6020_sleep_begin(struct apple_sleep *c)
 			 t->dry_words[9], t->dry_words[10], t->dry_words[11]);
 		return -EBUSY;
 	}
+	/* Record magic in +0 and stage 0x01 in +1 before sleep_pins_save() / device suspend. */
+	t6020_sleep_note(c, 0, PMU_NOTE_MAGIC);
+	t6020_sleep_note(c, 2, (u8)FIELD_GET(PS_ACTUAL, readl(c->ps + T6020_PS_GPIO)));
 	t6020_crumb(t, 0x01);
 	return 0;
 }
@@ -556,7 +565,7 @@ static int t6020_sleep_display_off(struct apple_sleep *c)
 	/* Shorten WD2 once all devices have suspended so any late hang auto-resets cleanly. */
 	if (!t6020_sleep_dry(c)) {
 		apple_sleep_set_wd2(c, 25);
-		t6020_crumb(t6020_sleep, 0x02);
+		t6020_crumb(t6020_sleep, 0x3a);
 	}
 	/* TODO(t6020): wire DCP cold-stop / iBoot disp0 restart (R61M6). */
 	return 0;
@@ -567,7 +576,7 @@ static int t6020_sleep_final_check(struct apple_sleep *c)
 	struct t6020_sleep *t = t6020_sleep;
 
 	if (!t6020_sleep_dry(c)) {
-		t6020_crumb(t, 0x03);
+		t6020_crumb(t, 0x3b);
 		return 0;
 	}
 	t6020_capture_dry(c, t);
@@ -576,7 +585,7 @@ static int t6020_sleep_final_check(struct apple_sleep *c)
 
 static void t6020_sleep_prepare_regs(struct apple_sleep *c)
 {
-	t6020_crumb(t6020_sleep, 0x04);
+	t6020_crumb(t6020_sleep, 0x3c);
 }
 
 static void t6020_sleep_undo_regs(struct apple_sleep *c)
@@ -676,7 +685,7 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	int pass, idx;
 	u32 v;
 
-	t6020_crumb(t, 0x10);
+	t6020_crumb(t, 0x70);
 	t->sep_saved = readl(t->ps_east + T6020_PSE_SEP);
 
 	/* 0. Snapshot every T6020 PMGR power word before lowering anything */
@@ -746,7 +755,7 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	t6020_ps_lower_list(c->ps, t6020_pmp_ps_offs, t->pmp_saved,
 			    ARRAY_SIZE(t6020_pmp_ps_offs));
 
-	t6020_crumb(t, 0x11);
+	t6020_crumb(t, 0x71);
 
 	/*
 	 * 5. Lower all remaining macOS-OFF PMGR domains (clearing AUTO_ENABLE)
@@ -827,7 +836,7 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		readq_poll_timeout_atomic(t->dvfs[i], dv, !(dv & T6020_DVFS_APSC_BUSY), 1, 10000);
 	}
 
-	t6020_crumb(t, 0x12);
+	t6020_crumb(t, 0x72);
 
 	/* 11. Filtered MCC/SLC drain, PMP DVFS idle, AOP GPIO IRQ clear, error-handler zeros */
 	for (i = 0; i < ARRAY_SIZE(t6020_mem_writes); i++) {
@@ -853,7 +862,7 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	apple_sleep_set_wd2(c, 15);
 
 	/* 13. Final pre-commit breadcrumb, then quiet nub-spmi0/1 (W1C-acking SPMI_IRQ_NOTIFY) */
-	t6020_crumb(t, 0x13);
+	t6020_crumb(t, 0x73);
 	writel(U32_MAX, t->spmi + SPMI_NOTIFY_ACK);
 	(void)readl(t->spmi + SPMI_NOTIFY_ACK);
 	writel(T6020_SPMI_NOTIFY_SLEEP, t->spmi + SPMI_NOTIFY_ENABLE);
@@ -901,7 +910,7 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 
 	/* Re-arm WD1 (35 s) over device resume until .finish */
 	t6020_arm_wd1(c, 35);
-	t6020_crumb(t, 0x21);
+	t6020_crumb(t, 0x81);
 
 	/* 1. Restore PLL & ClkGen */
 	writel(t->pll_saved, t->plloff);
@@ -935,7 +944,7 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 		writel(t->amcc_saved[i][1], t->amcc[i] + 8);
 	}
 
-	t6020_crumb(t, 0x22);
+	t6020_crumb(t, 0x82);
 
 	/*
 	 * 4. Multi-pass restore of every PMGR domain that was fully ON before
@@ -992,13 +1001,13 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 					       10, T6020_SEP_WAIT_US);
 	t->sep_after = v;
 
-	t6020_crumb(t, 0x23);
+	t6020_crumb(t, 0x83);
 
 	/* 6. Restore AP GPIO pins now that peripheral PMGR domains are back on */
 	c->pins_lost = c->pins_saved_valid;
 	apple_sleep_restore_pins();
 	apple_sleep_set_wd2(c, WDT_SUSPEND_SECS);
-	t6020_crumb(t, 0x24);
+	t6020_crumb(t, 0x84);
 	t->returned = true;
 }
 
@@ -1021,7 +1030,7 @@ static void t6020_sleep_finish(struct apple_sleep *c)
 	if (!t->returned)
 		return;
 	t->returned = false;
-	t6020_crumb(t, 0x25);
+	t6020_crumb(t, 0x85);
 	dev_info(c->dev,
 		 "wake complete: clusters E %#x P0 %#x P1 %#x, ps restored %u (left %u), sep %#x -> %#x (%d), wd2 ctl=%#x cnt=%#x alarm=%#x\n",
 		 t->cluster_woke[0], t->cluster_woke[1], t->cluster_woke[2],
@@ -1062,6 +1071,7 @@ static const struct apple_sleep_ops t6020_sleep_ops = {
 	.finish = t6020_sleep_finish,
 	.cpu_prepare = t6020_sleep_cpu_prepare,
 	.cpu_restore = t6020_sleep_cpu_restore,
+	.note = t6020_sleep_note,
 };
 
 static const struct apple_sleep_soc t6020_sleep_soc = {

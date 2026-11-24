@@ -622,6 +622,8 @@ struct apple_sleep_ops {
 	void (*post_timer)(struct apple_sleep *s);
 	/* The dry run's list: does macOS have this ps word off at its commit? */
 	bool (*macos_off_at_commit)(u32 offset);
+	/* Optional SoC-specific PMU scratch note (e.g. Maverick PMU 0x6004..0x6007). */
+	void (*note)(struct apple_sleep *s, u8 off, u8 val);
 };
 
 /*
@@ -3214,6 +3216,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 {
 	const struct apple_sleep_domains *d = &s->soc->ps;
 	bool refused = false, idled = false;
+	u8 why = 0;
 	int i;
 
 	sleep_note(s, 0x20);
@@ -3229,6 +3232,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 			dev_err(s->dev, "refused: %s is running and its driver has not quiesced it\n",
 				dev_name(c->dev));
 			refused = true;
+			why |= BIT(0);
 		}
 	}
 
@@ -3236,12 +3240,14 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	    (read_cpuid_mpidr() & MPIDR_HWID_BITMASK) != s->mbox->boot_mpidr) {
 		dev_err(s->dev, "refused: wrong CPU, or other CPUs online\n");
 		refused = true;
+		why |= BIT(1);
 	}
 
 	/* Only a driver takes the display to where its domain can be lowered. */
 	if (s->soc->ndisp && !s->display[0].bound) {
 		dev_err(s->dev, "refused: no driver bound to the display coprocessor\n");
 		refused = true;
+		why |= BIT(2);
 	}
 
 	/*
@@ -3251,6 +3257,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	if (!s->soc->own_wake && !s->wake_enable_count) {
 		dev_err(s->dev, "refused: no wake source enabled in the device tree\n");
 		refused = true;
+		why |= BIT(3);
 	}
 
 	sleep_note(s, 0x21);
@@ -3315,8 +3322,10 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	if (apple_sleep_gate_failed(s))
 		refused = true;
 
-	if (refused)
+	if (refused) {
+		sleep_note_at(s, 2, why);
 		return -EBUSY;
+	}
 
 	sleep_note(s, 0x28);
 	/* A dry run, which stops right after this, writes no power word (as in b27). */
@@ -4852,6 +4861,10 @@ static bool sleep_notes_on(struct apple_sleep *s)
  */
 static void sleep_note_at(struct apple_sleep *s, u8 off, u8 val)
 {
+	if (s && s->soc->ops->note && READ_ONCE(sleep_pmu_notes)) {
+		s->soc->ops->note(s, off, val);
+		return;
+	}
 	if (sleep_notes_on(s))
 		sleep_pmu_write(s, PMU_NOTE_BASE + off, val);
 }
@@ -5950,11 +5963,16 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 			return ret;
 		}
 	}
+	sleep_note(s, 0x10);
 	ret = apple_sleep_refuse(s);
-	if (ret)
+	if (ret) {
+		sleep_note(s, 0x2f);
 		return ret;
+	}
+	sleep_note(s, 0x30);
 	ret = apple_sleep_cpus_hold(s);
 	if (!ret) {
+		sleep_note(s, 0x31);
 		step = "display prepare";
 		if (s->soc->regions)
 			s->regs_staged = true;
@@ -5966,6 +5984,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		ret = s->soc->ops->stage(s);
 	}
 	if (!ret) {
+		sleep_note(s, 0x32);
 		step = "coprocessor checks";
 		ret = apple_sleep_coprocs_check(s);
 	}
@@ -5974,6 +5993,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		ret = apple_sleep_smc_late_notice(s);
 	}
 	if (!ret && s->soc->ops->final_check) {
+		sleep_note(s, 0x33);
 		step = "final check";
 		ret = s->soc->ops->final_check(s);
 	}
@@ -5991,14 +6011,18 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		if (ret)
 			panic("Apple SEP refused after the always-on GPU stop: %d", ret);
 	} else if (!ret) {
+		sleep_note(s, 0x34);
 		ret = apple_sleep_enclave_stop(s);
 	}
 	if (ret) {
+		sleep_note_at(s, 2, (u8)(-ret));
+		sleep_note(s, 0x3f);
 		dev_dbg(s->dev, "refused before any commit coprocessor stop: %d\n", ret);
 		spin_table_unhold_parked();
 		apple_sleep_enter_cleanup(s);
 		return ret;
 	}
+	sleep_note(s, 0x35);
 	/* SEP success belongs to irreversible commitment, never cancellation. */
 	s->entry_committed = true;
 	/* No returning error path below this point. */
@@ -6045,6 +6069,7 @@ static int apple_sleep_enter_early(struct apple_sleep *s)
 {
 	int ret;
 
+	sleep_note(s, 0x05);
 	s->entry_committed = false;
 	s->cntkctl = read_sysreg(cntkctl_el1);
 	ret = cpu_suspend(0, apple_sleep_enter_saved);
@@ -6462,6 +6487,7 @@ static int apple_sleep_begin(suspend_state_t state)
 		apple_sleep->usb_down_ran = false;
 		apple_sleep->smc_woke_alone = false;
 		sleep_pins_save(apple_sleep);
+		sleep_note(apple_sleep, 0x0e);
 	}
 	apple_sleep_set_wd2(apple_sleep, WDT_SUSPEND_SECS);
 	pm_set_suspend_via_firmware();
@@ -6736,6 +6762,8 @@ static int apple_sleep_late_scope_begin(void)
 {
 	const char *step = "V27 display scope";
 	int ret;
+
+	sleep_note(apple_sleep, 0x04);
 
 	/*
 	 * J714s: every device's noirq suspend is done, the USB PHYs' stops with them. macOS opens
