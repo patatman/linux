@@ -7399,7 +7399,8 @@ static int atcphy_suspend_noirq(struct device *dev)
 static void atcphy_sleep_lost_common(struct apple_atcphy *atcphy)
 {
 	if ((!atcphy->hw->has_t8140_dp &&
-	     !of_device_is_compatible(atcphy->np, "apple,t8142-atcphy")) ||
+	     !of_device_is_compatible(atcphy->np, "apple,t8142-atcphy") &&
+	     !of_device_is_compatible(atcphy->np, "apple,t6020-atcphy")) ||
 	    !atcphy->hw->restore_after_pd_off || !pm_resume_via_firmware())
 		return;
 	WRITE_ONCE(atcphy->pd_was_off, true);
@@ -7930,6 +7931,27 @@ static const struct atcphy_hw atcphy_hw_t8103 = {
 	.park_pipe_unlocked = true,
 };
 
+/*
+ * T6020/T6021 (M2 Pro/Max): the T8103 layout, but the PIPE lock is only
+ * acknowledged while the dummy PIPE PHY is enabled, as on T8122. iBoot leaves
+ * the bit set; it resets when the PHY loses power (runtime power-down or a
+ * firmware-driven deep sleep), after which USB3 start fails with
+ * "Pipehandler lock not acked". Re-enable it on every park and re-run full
+ * restore after power loss.
+ */
+static const struct atcphy_hw atcphy_hw_t6020 = {
+	.gen = ATCPHY_GENERATION_T8103,
+	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8103,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8103,
+	.configure_post_tunable = atcphy_configure_post_tunable_t8103,
+	.pipe_mux_clk = PIPEHANDLER_MUX_CTRL_CLK_T8103,
+	.pipe_mux_data = PIPEHANDLER_MUX_CTRL_DATA_T8103,
+	.has_usb4 = true,
+	.park_pipe_unlocked = true,
+	.park_dummy_phy = true,
+	.restore_after_pd_off = true,
+};
+
 static const struct atcphy_hw atcphy_hw_t8122 = {
 	.gen = ATCPHY_GENERATION_T8122,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
@@ -7984,6 +8006,7 @@ static const struct atcphy_hw atcphy_hw_t8142 = {
 };
 
 static const struct of_device_id atcphy_match[] = {
+	{ .compatible = "apple,t6020-atcphy", .data = &atcphy_hw_t6020 },
 	{ .compatible = "apple,t8103-atcphy", .data = &atcphy_hw_t8103 },
 	{ .compatible = "apple,t8122-atcphy", .data = &atcphy_hw_t8122 },
 	{ .compatible = "apple,t8132-atcphy", .data = &atcphy_hw_t8132 },
