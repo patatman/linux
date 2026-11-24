@@ -3275,7 +3275,8 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	}
 
 	/* Only ANS's driver can stop it, and it doesn't come back without a real sleep. */
-	if (!idled && (sleep_ps_on(s, d->ans) || sleep_ps_on(s, d->apcie_sys_gp))) {
+	if (!idled && ((d->ans && sleep_ps_on(s, d->ans)) ||
+		       (d->apcie_sys_gp && sleep_ps_on(s, d->apcie_sys_gp)))) {
 		dev_err(s->dev, "refused: ANS or PCIe is on with no driver to stop it\n");
 		refused = true;
 	}

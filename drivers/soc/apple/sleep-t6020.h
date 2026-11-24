@@ -241,7 +241,7 @@ struct t6020_sleep {
 	u64 dvfs_saved[3];
 	u32 amcc_saved[T6020_AMCC_PLANES][2];
 	u32 afr_saved, sio_saved, sio_cpu_saved;
-	u32 fabric_saved[2]; /* AFNC1_LW2 (ps), AFNC2_LW1 (ps_east) */
+	u32 fabric_saved[3]; /* AFNC1_LW2 (ps), AFNC2_LW1 (ps_east), APCIE_GP_SYS (ps_east) */
 	u32 atc_saved[ARRAY_SIZE(t6020_atc_ps_offs)];
 	u32 aon_saved[ARRAY_SIZE(t6020_aon_mini_offs)];
 	u32 pmp_saved[ARRAY_SIZE(t6020_pmp_ps_offs)];
@@ -311,23 +311,30 @@ static void __iomem *t6020_sleep_map(struct device *dev, const char *name, size_
 
 /*
  * Maverick PMU scratch breadcrumb helpers (nub-spmi0 USID 0xb, reg 0x6004..0x6007).
- * Bounded 5 ms wait using cntpct_el0; W1C-acks SPMI_NOTIFY_ACK so writing a
- * breadcrumb never leaves a pending controller IRQ.
+ * Masks SPMI_NOTIFY_REPLY around each exchange (like apple_sleep_pmu_write) so
+ * spmi-apple-controller's IRQ handler cannot race with probe/begin accesses,
+ * uses a bounded 5 ms cntpct_el0 wait, and W1C-acks SPMI_NOTIFY_ACK afterwards.
  */
 static int t6020_pmu_spmi_write(struct t6020_sleep *t, u16 reg, const u8 *buf, unsigned int len)
 {
 	void __iomem *b = t->spmi;
+	unsigned long flags;
 	u64 t0, lim = 120000; /* ~5 ms at 24 MHz */
-	u32 data = 0;
+	u32 data = 0, enable;
 	unsigned int i;
+	int ret = -ETIMEDOUT;
 
 	if (!b || !READ_ONCE(sleep_pmu_notes) || len < 1 || len > 4)
 		return -EINVAL;
 
+	local_irq_save(flags);
+	enable = readl(b + SPMI_NOTIFY_ENABLE);
+	writel(enable & ~SPMI_NOTIFY_REPLY, b + SPMI_NOTIFY_ENABLE);
+
 	t0 = read_sysreg(cntpct_el0);
 	while (!(readl(b + T6020_SPMI_STATUS) & T6020_SPMI_TX_EMPTY)) {
 		if (read_sysreg(cntpct_el0) - t0 >= lim)
-			return -ETIMEDOUT;
+			goto out;
 	}
 	for (i = 0; i < 16 && !(readl(b + T6020_SPMI_STATUS) & T6020_SPMI_RX_EMPTY); i++)
 		(void)readl(b + T6020_SPMI_RSP);
@@ -342,29 +349,39 @@ static int t6020_pmu_spmi_write(struct t6020_sleep *t, u16 reg, const u8 *buf, u
 	do {
 		if (!(readl(b + T6020_SPMI_STATUS) & T6020_SPMI_RX_EMPTY)) {
 			(void)readl(b + T6020_SPMI_RSP);
-			writel(1, b + SPMI_NOTIFY_ACK);
-			(void)readl(b + SPMI_NOTIFY_ACK);
-			return 0;
+			ret = 0;
+			break;
 		}
 	} while (read_sysreg(cntpct_el0) - t0 < lim);
 
-	return -ETIMEDOUT;
+out:
+	writel(1, b + SPMI_NOTIFY_ACK);
+	(void)readl(b + SPMI_NOTIFY_ACK);
+	writel(enable, b + SPMI_NOTIFY_ENABLE);
+	local_irq_restore(flags);
+	return ret;
 }
 
 static int t6020_pmu_spmi_read(struct t6020_sleep *t, u16 reg, u8 *buf, unsigned int len)
 {
 	void __iomem *b = t->spmi;
+	unsigned long flags;
 	u64 t0, lim = 120000;
-	u32 rsp;
+	u32 rsp, enable;
 	unsigned int i;
+	int ret = -ETIMEDOUT;
 
 	if (!b || len < 1 || len > 4)
 		return -EINVAL;
 
+	local_irq_save(flags);
+	enable = readl(b + SPMI_NOTIFY_ENABLE);
+	writel(enable & ~SPMI_NOTIFY_REPLY, b + SPMI_NOTIFY_ENABLE);
+
 	t0 = read_sysreg(cntpct_el0);
 	while (!(readl(b + T6020_SPMI_STATUS) & T6020_SPMI_TX_EMPTY)) {
 		if (read_sysreg(cntpct_el0) - t0 >= lim)
-			return -ETIMEDOUT;
+			goto out;
 	}
 	for (i = 0; i < 16 && !(readl(b + T6020_SPMI_STATUS) & T6020_SPMI_RX_EMPTY); i++)
 		(void)readl(b + T6020_SPMI_RSP);
@@ -375,19 +392,24 @@ static int t6020_pmu_spmi_read(struct t6020_sleep *t, u16 reg, u8 *buf, unsigned
 	t0 = read_sysreg(cntpct_el0);
 	while (readl(b + T6020_SPMI_STATUS) & T6020_SPMI_RX_EMPTY) {
 		if (read_sysreg(cntpct_el0) - t0 >= lim)
-			return -ETIMEDOUT;
+			goto out;
 	}
 	(void)readl(b + T6020_SPMI_RSP); /* reply header */
 	while (readl(b + T6020_SPMI_STATUS) & T6020_SPMI_RX_EMPTY) {
 		if (read_sysreg(cntpct_el0) - t0 >= lim)
-			return -ETIMEDOUT;
+			goto out;
 	}
 	rsp = readl(b + T6020_SPMI_RSP);
 	for (i = 0; i < len; i++)
 		buf[i] = (rsp >> (8 * i)) & 0xff;
+	ret = 0;
+
+out:
 	writel(1, b + SPMI_NOTIFY_ACK);
 	(void)readl(b + SPMI_NOTIFY_ACK);
-	return 0;
+	writel(enable, b + SPMI_NOTIFY_ENABLE);
+	local_irq_restore(flags);
+	return ret;
 }
 
 static void t6020_crumb(struct t6020_sleep *t, u8 stage)
@@ -460,14 +482,19 @@ static int t6020_sleep_map_regs(struct apple_sleep *c)
 	}
 
 	/* Read and clear any previous sleep breadcrumb left in Maverick PMU scratch. */
-	if (READ_ONCE(sleep_pmu_notes) &&
-	    !t6020_pmu_spmi_read(t, T6020_PMU_CRUMB_REG, prev, sizeof(prev))) {
-		if (prev[0] || prev[1] || prev[2] || prev[3]) {
+	if (READ_ONCE(sleep_pmu_notes)) {
+		int pmu_ret = t6020_pmu_spmi_read(t, T6020_PMU_CRUMB_REG, prev, sizeof(prev));
+
+		if (pmu_ret) {
+			dev_warn(dev, "Maverick PMU scratch read failed: %d\n", pmu_ret);
+		} else if (prev[0] || prev[1] || prev[2] || prev[3]) {
 			static const u8 zero[4] = { 0 };
 
 			dev_info(dev, "previous sleep PMU breadcrumb: stage=%#02x aux=%#02x %#02x %#02x\n",
 				 prev[0], prev[1], prev[2], prev[3]);
 			t6020_pmu_spmi_write(t, T6020_PMU_CRUMB_REG, zero, sizeof(zero));
+		} else {
+			dev_info(dev, "Maverick PMU scratch 0x6004 read OK (0x00)\n");
 		}
 	}
 
@@ -520,11 +547,17 @@ static int t6020_sleep_begin(struct apple_sleep *c)
 			 t->dry_words[9], t->dry_words[10], t->dry_words[11]);
 		return -EBUSY;
 	}
+	t6020_crumb(t, 0x01);
 	return 0;
 }
 
 static int t6020_sleep_display_off(struct apple_sleep *c)
 {
+	/* Shorten WD2 once all devices have suspended so any late hang auto-resets cleanly. */
+	if (!t6020_sleep_dry(c)) {
+		apple_sleep_set_wd2(c, 25);
+		t6020_crumb(t6020_sleep, 0x02);
+	}
 	/* TODO(t6020): wire DCP cold-stop / iBoot disp0 restart (R61M6). */
 	return 0;
 }
@@ -533,14 +566,17 @@ static int t6020_sleep_final_check(struct apple_sleep *c)
 {
 	struct t6020_sleep *t = t6020_sleep;
 
-	if (!t6020_sleep_dry(c))
+	if (!t6020_sleep_dry(c)) {
+		t6020_crumb(t, 0x03);
 		return 0;
+	}
 	t6020_capture_dry(c, t);
 	return -EAGAIN;
 }
 
 static void t6020_sleep_prepare_regs(struct apple_sleep *c)
 {
+	t6020_crumb(t6020_sleep, 0x04);
 }
 
 static void t6020_sleep_undo_regs(struct apple_sleep *c)
@@ -585,9 +621,17 @@ static void t6020_deep_wfi_arm(void)
 	       T6020_ACC_OVRD_DEEP_SLEEP;
 	write_sysreg_s(acc, SYS_APL_ACC_OVRD_T6020);
 
-	cyc &= ~(T6020_CYC_OVRD_WFI_MODE | T6020_CYC_OVRD_DISABLE_WFI_RET);
-	cyc |= FIELD_PREP(T6020_CYC_OVRD_WFI_MODE, 3) | T6020_CYC_OVRD_DISABLE_WFI_RET;
+	cyc &= ~(T6020_CYC_OVRD_WFI_MODE | T6020_CYC_OVRD_DISABLE_WFI_RET |
+		 T6020_CYC_OVRD_FIQ_MODE | T6020_CYC_OVRD_IRQ_MODE);
+	cyc |= FIELD_PREP(T6020_CYC_OVRD_WFI_MODE, 3) |
+	       FIELD_PREP(T6020_CYC_OVRD_FIQ_MODE, 2) |
+	       FIELD_PREP(T6020_CYC_OVRD_IRQ_MODE, 2) |
+	       T6020_CYC_OVRD_DISABLE_WFI_RET;
 	write_sysreg_s(cyc, SYS_APL_CYC_OVRD_T6020);
+	if (is_kernel_in_hyp_mode()) {
+		write_sysreg_s(0, SYS_CNTP_CTL_EL02);
+		write_sysreg_s(0, SYS_CNTV_CTL_EL02);
+	}
 	isb();
 }
 
@@ -726,11 +770,15 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		}
 	}
 
-	/* 6. Fabric domains (leave apcie_gp_sys untouched per R61P..R61R) */
+	/* 6. Fabric domains: set AUTO_ENABLE on AFNC1_LW2, AFNC2_LW1, and APCIE_GP_SYS (R61P..R61R) */
 	t->fabric_saved[0] = readl(c->ps + T6020_PS_AFNC1_LW2);
 	t->fabric_saved[1] = readl(t->ps_east + T6020_PSE_AFNC2_LW1);
+	t->fabric_saved[2] = readl(t->ps_east + T6020_PSE_APCIE_GP_SYS);
 	writel(T6020_FABRIC_SLEEP_VAL, c->ps + T6020_PS_AFNC1_LW2);
 	writel(T6020_FABRIC_SLEEP_VAL, t->ps_east + T6020_PSE_AFNC2_LW1);
+	writel(T6020_FABRIC_SLEEP_VAL, t->ps_east + T6020_PSE_APCIE_GP_SYS);
+	if (!(readl(t->ps_east + T6020_PSE_SEP) & PS_DEV_DISABLE))
+		writel(T6020_FABRIC_SLEEP_VAL, t->ps_east + T6020_PSE_SEP);
 
 	/* 7. SoC clusters off: PACC0, PACC1, ANE0, AVEMSR, DISPLAY, then EACC */
 	for (i = 0; i < ARRAY_SIZE(t6020_cluster_offs); i++) {
@@ -793,10 +841,16 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	}
 	dsb(sy);
 
-	/* 12. Disarm WD0 and WD1 before commit (WD2 acts as the 60 s commit watchdog) */
+	/*
+	 * 12. Disarm WD0 and WD1 before commit; arm WD2 for 15 s so a failed
+	 *     commit auto-resets cleanly without needing a 10 s power-button
+	 *     cut (preserving Maverick PMU scratch). On a real S2R power cut
+	 *     WD2 freezes while the SoC is powered down.
+	 */
 	writel(0, c->wdt + WDT_WD0_CTL);
 	writel(0, c->wdt + WDT_WD0_COUNT);
 	writel(0, c->wdt + T6020_WDT_WD1_CTL);
+	apple_sleep_set_wd2(c, 15);
 
 	/* 13. Final pre-commit breadcrumb, then quiet nub-spmi0/1 (W1C-acking SPMI_IRQ_NOTIFY) */
 	t6020_crumb(t, 0x13);
@@ -845,8 +899,8 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 	t->wd2_found[1] = readl(c->wdt + WDT_WD2_COUNT);
 	t->wd2_found[2] = readl(c->wdt + WDT_WD2_ALARM);
 
-	/* Re-arm WD1 over device resume until .end */
-	t6020_arm_wd1(c, WDT_SUSPEND_SECS);
+	/* Re-arm WD1 (35 s) over device resume until .finish */
+	t6020_arm_wd1(c, 35);
 	t6020_crumb(t, 0x21);
 
 	/* 1. Restore PLL & ClkGen */
@@ -891,7 +945,7 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 	t->ps_restored = 0;
 	t->ps_left = 0;
 	for (pass = 0; pass < 6; pass++) {
-		u32 touched = 0;
+		u32 progressed = 0;
 
 		t->ps_left = 0;
 		for (i = 0; i < ARRAY_SIZE(t6020_ps_table); i++) {
@@ -906,21 +960,24 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 				continue;
 			if (FIELD_GET(PS_TARGET, cur) != 0xf) {
 				writel((cur & ~PS_TARGET) | 0xf, base + t6020_ps_table[i].off);
-				touched++;
+				progressed++;
 				if (!pass)
 					t->ps_restored++;
 			}
 			if (readl_poll_timeout_atomic(base + t6020_ps_table[i].off, v,
 						      FIELD_GET(PS_ACTUAL, v) == 0xf, 5, 1000))
 				t->ps_left++;
+			else
+				progressed++;
 		}
-		if (!t->ps_left || !touched)
+		if (!t->ps_left || !progressed)
 			break;
 	}
 
 	/* Restore fabric, AFR, SIO and SIO_CPU saved words */
 	writel(t->fabric_saved[0] & ~PS_FLAGS, c->ps + T6020_PS_AFNC1_LW2);
 	writel(t->fabric_saved[1] & ~PS_FLAGS, t->ps_east + T6020_PSE_AFNC2_LW1);
+	writel(t->fabric_saved[2] & ~PS_FLAGS, t->ps_east + T6020_PSE_APCIE_GP_SYS);
 	writel(t->afr_saved & ~T6020_PS_RESTORE_CLEAR, t->ps_gfx + T6020_PSG_AFR);
 	writel(t->sio_saved & ~T6020_PS_RESTORE_CLEAR, t->ps_east + T6020_PSE_SIO);
 	writel(t->sio_cpu_saved & ~T6020_PS_RESTORE_CLEAR, t->ps_east + T6020_PSE_SIO_CPU);
@@ -1013,6 +1070,7 @@ static const struct apple_sleep_soc t6020_sleep_soc = {
 	},
 	.early_context = true,
 	.untested = true,
+	.boot_wfi_delay_ms = 3,
 	.ops = &t6020_sleep_ops,
 	/* No machine: J414s/J416s come in 10-core and 12-core M2 Pro bins. */
 	.boot_mpidr = 0x0,
