@@ -332,6 +332,13 @@ module_param(t6020_fabric_wait_ms, uint, 0644);
  * as index - start (ff: none); with t6020_diff_vals, six pairs of (index - start, our byte).
  */
 /* As Aurora-DeepIdle's working mask (0xc16dcb3f): no SPMI notify enable write, only the acks */
+/*
+ * WD1 over the kernel's wake path, in seconds. Set well apart from t6020_commit_wd1_secs and
+ * WD2's 60 s, the time to the reset tells which dog fired: the commit's WD1 (the SoC never
+ * left the awake state), this one (the kernel's wake path ran), or WD2.
+ */
+static unsigned int t6020_resume_wd1_secs = T6020_WDT_RESUME_SECS;
+module_param(t6020_resume_wd1_secs, uint, 0644);
 static bool t6020_no_spmi_notify;
 module_param(t6020_no_spmi_notify, bool, 0644);
 /* ATC0_USB stays on, as macOS has it at its commit (0xff) */
@@ -504,6 +511,8 @@ static void t6020_sleep_note(struct apple_sleep *c, u8 off, u8 val)
 {
 	if (off < 4)
 		t6020_pmu_spmi_write(t6020_sleep, T6020_PMU_CRUMB_REG + off, &val, 1);
+	else if (off == 4)	/* apple_sleep_note_sub(): a peer driver's own step */
+		t6020_pmu_spmi_write(t6020_sleep, 0x600c, &val, 1);
 	else if (off >= 0x10 && off < 0x18)
 		t6020_pmu_spmi_write(t6020_sleep, 0x6000U + off, &val, 1);
 }
@@ -1454,7 +1463,7 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 	t->wd2_found[2] = readl(c->wdt + T6020_WDT_WD2_BITE);
 
 	/* Re-arm WD1 (50 s) over device resume until .end puts apple_wdt's back */
-	apple_sleep_set_wd2(c, T6020_WDT_RESUME_SECS);
+	apple_sleep_set_wd2(c, clamp(READ_ONCE(t6020_resume_wd1_secs), 5U, 170U));
 	t6020_crumb(t, 0x81);
 
 	/* 1. Restore PLL & ClkGen */
@@ -1548,7 +1557,7 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 	/* 6. Restore AP GPIO pins now that peripheral PMGR domains are back on */
 	c->pins_lost = c->pins_saved_valid;
 	apple_sleep_restore_pins();
-	apple_sleep_set_wd2(c, T6020_WDT_RESUME_SECS);
+	apple_sleep_set_wd2(c, clamp(READ_ONCE(t6020_resume_wd1_secs), 5U, 170U));
 	t6020_crumb(t, 0x84);
 	t->returned = true;
 }
