@@ -137,6 +137,9 @@ struct aura_s2r_mailbox {
 #define WDT_WD0_COUNT		0x00
 #define WDT_WD0_CTL		0x0c
 #define WDT_WD1_COUNT		0x10
+#define WDT_WD1_BITE		0x14
+#define WDT_WD1_CTL		0x1c
+#define WDT_WD1_RESET_EN	BIT(2)
 #define WDT_WD2_COUNT		0x20
 #define WDT_WD2_ALARM		0x28
 #define WDT_WD2_CTL		0x2c
@@ -809,6 +812,11 @@ struct apple_sleep_soc {
 	 * the commit (apple_sleep.early_wfi): XNU's order (T8142, J813 ten-core trace).
 	 */
 	bool early_cpu_wfi;
+	/*
+	 * The sleep's safety net is WD1 (count +0x10, bite +0x14, control +0x1c, reset enable
+	 * bit 2), which apple_wdt also drives: the one it had is put back at .end.
+	 */
+	bool wdt_wd1;
 };
 
 struct apple_sleep {
@@ -915,6 +923,9 @@ struct apple_sleep {
 
 	/* Filled in for the report after a return. */
 	u32 wake_status[WAKE_WORDS];
+	/* With wdt_wd1: WD1's control and bite time at .begin, put back at .end */
+	u32 wd1_saved_ctl, wd1_saved_bite;
+	bool wd1_saved;
 	u64 dvfm_ctl[SLEEP_CLUSTERS];
 	u64 dvfm_saved[SLEEP_CLUSTERS][ARRAY_SIZE(sleep_dvfm_words)];
 	bool dvfm_parked;
@@ -4491,6 +4502,13 @@ static void apple_sleep_lower_io(struct apple_sleep *s)
 
 static void apple_sleep_set_wd2(struct apple_sleep *s, unsigned int secs)
 {
+	if (s->soc->wdt_wd1) {
+		writel(0, s->wdt + WDT_WD1_CTL);
+		writel(0, s->wdt + WDT_WD1_COUNT);
+		writel(secs * WDT_TICKS_PER_S, s->wdt + WDT_WD1_BITE);
+		writel(WDT_WD1_RESET_EN, s->wdt + WDT_WD1_CTL);
+		return;
+	}
 	writel(0, s->wdt + WDT_WD2_CTL);
 	writel(0, s->wdt + WDT_WD2_COUNT);
 	writel(secs * WDT_TICKS_PER_S, s->wdt + WDT_WD2_ALARM);
@@ -6507,6 +6525,11 @@ static int apple_sleep_begin(suspend_state_t state)
 		sleep_pins_save(apple_sleep);
 		sleep_note(apple_sleep, 0x0e);
 	}
+	if (apple_sleep->soc->wdt_wd1 && !apple_sleep->wd1_saved) {
+		apple_sleep->wd1_saved_ctl = readl(apple_sleep->wdt + WDT_WD1_CTL);
+		apple_sleep->wd1_saved_bite = readl(apple_sleep->wdt + WDT_WD1_BITE);
+		apple_sleep->wd1_saved = true;
+	}
 	apple_sleep_set_wd2(apple_sleep, WDT_SUSPEND_SECS);
 	pm_set_suspend_via_firmware();
 	sleep_ans_late_open();
@@ -6526,8 +6549,17 @@ static void apple_sleep_end(void)
 	/* Nothing left by now after a wake; the platform wake takes it */
 	if (pm_suspend_via_firmware() && apple_sleep->soc->ops->pmu_wake)
 		apple_sleep->soc->ops->pmu_wake(apple_sleep);
-	if (pm_suspend_via_firmware())
+	if (pm_suspend_via_firmware() && apple_sleep->soc->wdt_wd1) {
+		if (apple_sleep->wd1_saved) {
+			writel(0, apple_sleep->wdt + WDT_WD1_CTL);
+			writel(0, apple_sleep->wdt + WDT_WD1_COUNT);
+			writel(apple_sleep->wd1_saved_bite, apple_sleep->wdt + WDT_WD1_BITE);
+			writel(apple_sleep->wd1_saved_ctl, apple_sleep->wdt + WDT_WD1_CTL);
+			apple_sleep->wd1_saved = false;
+		}
+	} else if (pm_suspend_via_firmware()) {
 		writel(0, apple_sleep->wdt + WDT_WD2_CTL);
+	}
 }
 
 /*
@@ -6828,12 +6860,16 @@ static int apple_sleep_prepare(void)
 
 	/* Every device .suspend has run: no owner registers after this. */
 	sleep_ans_late_close();
+	/*
+	 * WD1 on its own (pre-M4 apple_wdt): apple_wdt's .suspend stopped it, and nothing else
+	 * would reset a hang between here and the commit, which arms it again.
+	 */
+	if (s && s->soc->wdt_wd1 && pm_suspend_via_firmware())
+		apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
 	sleep_note_at(s, 0, PMU_NOTE_MAGIC);
 	sleep_note_at(s, 2, 0);
 	sleep_note_at(s, 3, ++attempts);
 	sleep_note(s, 0x02);
-	if (s->soc->ops->note && s->soc->untested && READ_ONCE(sleep_untested_commit))
-		apple_sleep_set_wd2(s, 30);
 
 	/* With an encoder's domain linked, genpd has it off once the encoders are. */
 	if (s->soc->has_ave && !s->ave_pd_owned)

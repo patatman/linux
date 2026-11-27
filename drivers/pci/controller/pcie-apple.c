@@ -6996,6 +6996,7 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 			int i;
 
 			list_for_each_entry(port, &pcie->ports, entry) {
+				apple_pcie_port_disable_irq(port);
 				port->saved_intmask =
 					apple_pcie_port_readl(port, PORT_INTMSK);
 				for_each_set_bit(i, port->sid_map, port->sid_map_sz)
@@ -7695,6 +7696,7 @@ static void apple_pcie_s2r_work(struct work_struct *work)
 							 stat & PORT_LINKSTS_UP, 1000,
 							 link_up_timeout * 1000);
 			apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
+			apple_pcie_port_enable_irq(port);
 			dev_info(dev, "port %pOF link %s after deep sleep (%#x)\n",
 				 port->np, ret ? "still down" : "up", stat);
 			redone = true;
@@ -7702,6 +7704,10 @@ static void apple_pcie_s2r_work(struct work_struct *work)
 				any_up = true;
 		}
 	}
+
+	/* Re-enable IRQs on any port whose link stayed up or lacked perst_gpio. */
+	list_for_each_entry(port, &pcie->ports, entry)
+		apple_pcie_port_enable_irq(port);
 
 	if (!redone || !any_up)
 		return;
@@ -7731,12 +7737,16 @@ static void apple_pcie_s2r_work(struct work_struct *work)
 static int apple_pcie_resume(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+	struct apple_pcie_port *port;
 
 	if (!pcie || !pcie->s2r_conventional)
 		return 0;
 	pcie->s2r_conventional = false;
-	if (!pm_resume_via_firmware())
+	if (!pm_resume_via_firmware()) {
+		list_for_each_entry(port, &pcie->ports, entry)
+			apple_pcie_port_enable_irq(port);
 		return 0;
+	}
 	queue_work(system_long_wq, &pcie->s2r_work);
 	return 0;
 }
