@@ -245,8 +245,11 @@ static const struct {
 	{ 0x389c00000ULL, 0,       T6020_BANK_PS_EAST, T6020_PSE_DISP0_CPU0 }, /* disp0 */
 };
 
+#include "sleep-t6020-macos-off.h"
+
 struct t6020_sleep {
 	struct device *dev;
+	void __iomem *moff[ARRAY_SIZE(t6020_macos_off_pages)];
 	void __iomem *ps_east;
 	void __iomem *ps_mini;
 	void __iomem *ps_gfx;
@@ -494,6 +497,9 @@ static int t6020_sleep_map_regs(struct apple_sleep *c)
 	if (!t)
 		return -ENOMEM;
 	t->dev = dev;
+	/* Bring-up check only: the PMGR pages holding macOS's commit-time OFF words */
+	for (i = 0; i < ARRAY_SIZE(t6020_macos_off_pages); i++)
+		t->moff[i] = devm_ioremap(dev, t6020_macos_off_pages[i], 0x4000);
 
 	c->ps = t6020_sleep_map(dev, "ps", 0x400);
 	t->ps_east = t6020_sleep_map(dev, "ps-east", T6020_PSE_SEP + 4);
@@ -640,7 +646,7 @@ static int t6020_sleep_begin(struct apple_sleep *c)
 		static const u8 z[4] = { 0 };
 		u16 r;
 
-		for (r = 0x6008; r <= 0x6020; r += 4)
+		for (r = 0x6008; r <= 0x6024; r += 4)
 			t6020_pmu_spmi_write(t, r, z, 4);
 	}
 	t6020_sleep_note(c, 0, PMU_NOTE_MAGIC);
@@ -1244,6 +1250,35 @@ static void t6020_sleep_pre_commit(struct apple_sleep *c)
 	} else {
 		t6020_pac_saved[1] = 0;
 		t6020_pac_saved[2] = 1;
+	}
+
+	/*
+	 * Which PMGR words that macOS has off at its commit are still on now (actual
+	 * state != 0)? 0x6024 = count, first two indices (sleep-t6020-macos-off.h),
+	 * 0x6027 = 0x0c; 0x6018..0x601f the next eight indices (observer off only).
+	 */
+	{
+		u8 idx[10], hdr[4] = { 0, 0xff, 0xff, 0x0c };
+		unsigned int n = 0, k;
+
+		memset(idx, 0xff, sizeof(idx));
+		for (k = 0; k < ARRAY_SIZE(t6020_macos_off); k++) {
+			void __iomem *b = t->moff[t6020_macos_off[k].page];
+
+			if (!b || !(readl(b + t6020_macos_off[k].off) & 0xf0))
+				continue;
+			if (n < 2)
+				hdr[1 + n] = k;
+			else if (n < 12)
+				idx[n - 2] = k;
+			n++;
+		}
+		hdr[0] = min(n, 255U);
+		t6020_pmu_spmi_write(t, 0x6024, hdr, 4);
+		if (!READ_ONCE(t6020_observe_ms)) {
+			t6020_pmu_spmi_write(t, 0x6018, idx, 4);
+			t6020_pmu_spmi_write(t, 0x601c, idx + 4, 4);
+		}
 	}
 
 	/* Final pre-commit breadcrumb, then quiet nub-spmi0/1 before writel(1, commit) */
