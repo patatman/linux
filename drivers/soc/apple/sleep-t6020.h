@@ -149,11 +149,15 @@
 #define T6020_ACC_OVRD_DIS_PIO_ON_WFI	BIT_ULL(32)
 #define T6020_ACC_OVRD_DEEP_SLEEP	BIT_ULL(34)
 
-/* WD1 offsets in "wdt" (0x29e2c4000), dead-man watchdog across resume */
+/* WD1 / WD2 offsets in "wdt" (0x29e2c4000), T6020 apple_wdt layout */
 #define T6020_WDT_WD1_CUR		0x10
 #define T6020_WDT_WD1_BITE		0x14
 #define T6020_WDT_WD1_CTL		0x1c
 #define T6020_WDT_WD1_RESET_EN		BIT(2)
+#define T6020_WDT_WD2_CUR		0x20
+#define T6020_WDT_WD2_BITE		0x24
+#define T6020_WDT_WD2_CTL		0x2c
+#define T6020_WDT_WD2_RESET_EN		BIT(2)
 
 static const u32 t6020_clkgen_offs[] = { 0x160, 0x168, 0x164, 0x158, 0x16c };
 static const u32 t6020_cluster_offs[] = {
@@ -539,6 +543,22 @@ static void t6020_capture_dry(struct apple_sleep *c, struct t6020_sleep *t)
  * Refuse a dry run at .begin before macsmc sends MBSE = slpa, which on T6020
  * cuts ANS storage power and cannot be undone without a real power cut.
  */
+static void t6020_arm_wd1(struct apple_sleep *c, unsigned int secs)
+{
+	writel(0, c->wdt + T6020_WDT_WD1_CTL);
+	writel(0, c->wdt + T6020_WDT_WD1_CUR);
+	writel(secs * WDT_TICKS_PER_S, c->wdt + T6020_WDT_WD1_BITE);
+	writel(T6020_WDT_WD1_RESET_EN, c->wdt + T6020_WDT_WD1_CTL);
+}
+
+static void t6020_arm_wd2(struct apple_sleep *c, unsigned int secs)
+{
+	writel(0, c->wdt + T6020_WDT_WD2_CTL);
+	writel(0, c->wdt + T6020_WDT_WD2_CUR);
+	writel(secs * WDT_TICKS_PER_S, c->wdt + T6020_WDT_WD2_BITE);
+	writel(T6020_WDT_WD2_RESET_EN, c->wdt + T6020_WDT_WD2_CTL);
+}
+
 static int t6020_sleep_begin(struct apple_sleep *c)
 {
 	struct t6020_sleep *t = t6020_sleep;
@@ -564,6 +584,8 @@ static int t6020_sleep_begin(struct apple_sleep *c)
 		t6020_pmu_spmi_write(t, 0x6010, z, 4);
 		t6020_pmu_spmi_write(t, 0x6014, z, 4);
 	}
+	/* Arm T6020 WD1 hardware reset watchdog (35 s) across device suspend/late/noirq. */
+	t6020_arm_wd1(c, 35);
 	t6020_sleep_note(c, 0, PMU_NOTE_MAGIC);
 	t6020_sleep_note(c, 2, (u8)FIELD_GET(PS_ACTUAL, readl(c->ps + T6020_PS_GPIO)));
 	t6020_crumb(t, 0x01);
@@ -572,9 +594,9 @@ static int t6020_sleep_begin(struct apple_sleep *c)
 
 static int t6020_sleep_display_off(struct apple_sleep *c)
 {
-	/* Shorten WD2 once all devices have suspended so any late hang auto-resets cleanly. */
+	/* Shorten WD1 once all devices have suspended so any late hang auto-resets cleanly. */
 	if (!t6020_sleep_dry(c)) {
-		apple_sleep_set_wd2(c, 25);
+		t6020_arm_wd1(c, 25);
 		t6020_crumb(t6020_sleep, 0x3a);
 	}
 	/* TODO(t6020): wire DCP cold-stop / iBoot disp0 restart (R61M6). */
@@ -664,14 +686,6 @@ static void t6020_ps_lower_list(void __iomem *base, const u32 *offs, u32 *saved,
 		writel(saved[i] & ~T6020_PS_CLEAR, base + offs[i]);
 		readl_poll_timeout_atomic(base + offs[i], v, !FIELD_GET(PS_ACTUAL, v), 1, 10000);
 	}
-}
-
-static void t6020_arm_wd1(struct apple_sleep *c, unsigned int secs)
-{
-	writel(0, c->wdt + T6020_WDT_WD1_CTL);
-	writel(0, c->wdt + T6020_WDT_WD1_CUR);
-	writel(secs * WDT_TICKS_PER_S, c->wdt + T6020_WDT_WD1_BITE);
-	writel(T6020_WDT_WD1_RESET_EN, c->wdt + T6020_WDT_WD1_CTL);
 }
 
 /*
@@ -869,7 +883,7 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	writel(0, c->wdt + WDT_WD0_CTL);
 	writel(0, c->wdt + WDT_WD0_COUNT);
 	writel(0, c->wdt + T6020_WDT_WD1_CTL);
-	apple_sleep_set_wd2(c, 15);
+	t6020_arm_wd2(c, 15);
 
 	/* 13. Final pre-commit breadcrumb, then quiet nub-spmi0/1 (W1C-acking SPMI_IRQ_NOTIFY) */
 	t6020_crumb(t, 0x73);
@@ -1025,8 +1039,9 @@ static void t6020_sleep_finish(struct apple_sleep *c)
 {
 	struct t6020_sleep *t = t6020_sleep;
 
-	/* Disarm WD1 once resume finishes */
+	/* Disarm WD1 and WD2 once resume finishes */
 	writel(0, c->wdt + T6020_WDT_WD1_CTL);
+	writel(0, c->wdt + T6020_WDT_WD2_CTL);
 
 	if (t->dry_ran) {
 		t->dry_ran = false;

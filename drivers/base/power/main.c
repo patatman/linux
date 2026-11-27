@@ -1513,7 +1513,7 @@ static void apple_dpm_tag(struct device *dev, char out[9])
 	if (!len)
 		return;
 	if (len > 6 && !strcmp(name + len - 6, ".iommu")) {
-		snprintf(out, 9, "%.4sdart", name);
+		snprintf(out, 9, "%.5sdrt", name);
 		return;
 	}
 	if (len > 8)
