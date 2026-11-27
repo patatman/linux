@@ -248,6 +248,7 @@ static const struct {
 };
 
 #include "sleep-t6020-macos-off.h"
+#include "sleep-t6020-macos-ps.h"
 
 struct t6020_sleep {
 	struct device *dev;
@@ -324,6 +325,16 @@ module_param(t6020_fabric_extra, bool, 0644);
 /* ms the boot core idles (no MMIO) before the pre-commit check, for auto power-gating to settle */
 static unsigned int t6020_fabric_wait_ms;
 module_param(t6020_fabric_wait_ms, uint, 0644);
+/*
+ * >= 0: right before the commit, compare bits 7:0 (actual, target) of every PMGR power word
+ * with macOS's at its commit (sleep-t6020-macos-ps.h), from this table index on. 0x600c =
+ * mismatches from there on (capped at 255), 0x600f = 0x0e, 0x6018..0x6023 = the first twelve
+ * as index - start (ff: none); with t6020_diff_vals, six pairs of (index - start, our byte).
+ */
+static int t6020_diff_start = -1;
+module_param(t6020_diff_start, int, 0644);
+static bool t6020_diff_vals;
+module_param(t6020_diff_vals, bool, 0644);
 static u32 t6020_cluster_last_mask;
 
 static DEFINE_PER_CPU(u64, t6020_cyc_saved);
@@ -1294,7 +1305,37 @@ static void t6020_sleep_pre_commit(struct apple_sleep *c)
 		}
 		hdr[0] = min(n, 255U);
 		t6020_pmu_spmi_write(t, 0x6024, hdr, 4);
-		if (!READ_ONCE(t6020_observe_ms)) {
+		if (READ_ONCE(t6020_diff_start) >= 0) {
+			unsigned int start = READ_ONCE(t6020_diff_start), m = 0, slot = 0;
+			bool vals = READ_ONCE(t6020_diff_vals);
+			u8 list[12], head[4] = { 0, 0, 0, 0x0e };
+
+			memset(list, 0xff, sizeof(list));
+			for (k = start; k < ARRAY_SIZE(t6020_macos_ps); k++) {
+				void __iomem *b = t->moff[t6020_macos_ps[k].page];
+				u8 ours;
+
+				if (!b)
+					continue;
+				ours = readl(b + t6020_macos_ps[k].off);
+				if (ours == t6020_macos_ps[k].val)
+					continue;
+				m++;
+				if (k - start >= 0xff)
+					continue;
+				if (vals && slot + 1 < sizeof(list)) {
+					list[slot++] = k - start;
+					list[slot++] = ours;
+				} else if (!vals && slot < sizeof(list)) {
+					list[slot++] = k - start;
+				}
+			}
+			head[0] = min(m, 255U);
+			t6020_pmu_spmi_write(t, 0x600c, head, 4);
+			t6020_pmu_spmi_write(t, 0x6018, list, 4);
+			t6020_pmu_spmi_write(t, 0x601c, list + 4, 4);
+			t6020_pmu_spmi_write(t, 0x6020, list + 8, 4);
+		} else if (!READ_ONCE(t6020_observe_ms)) {
 			u32 ioa = readl(t->ps_east + T6020_PSE_AFNC2_IOA);
 			u32 ls = readl(t->ps_east + T6020_PSE_AFNC2_LS);
 			u32 lw1 = readl(t->ps_east + T6020_PSE_AFNC2_LW1);
