@@ -315,6 +315,8 @@ static void __iomem *t6020_sleep_map(struct device *dev, const char *name, size_
  * spmi-apple-controller's IRQ handler cannot race with probe/begin accesses,
  * uses a bounded 5 ms cntpct_el0 wait, and W1C-acks SPMI_NOTIFY_ACK afterwards.
  */
+static DEFINE_RAW_SPINLOCK(t6020_spmi_lock);
+
 static int t6020_pmu_spmi_write(struct t6020_sleep *t, u16 reg, const u8 *buf, unsigned int len)
 {
 	void __iomem *b = t->spmi;
@@ -327,7 +329,7 @@ static int t6020_pmu_spmi_write(struct t6020_sleep *t, u16 reg, const u8 *buf, u
 	if (!b || !READ_ONCE(sleep_pmu_notes) || len < 1 || len > 4)
 		return -EINVAL;
 
-	local_irq_save(flags);
+	raw_spin_lock_irqsave(&t6020_spmi_lock, flags);
 	enable = readl(b + SPMI_NOTIFY_ENABLE);
 	writel(enable & ~SPMI_NOTIFY_REPLY, b + SPMI_NOTIFY_ENABLE);
 
@@ -358,7 +360,7 @@ out:
 	writel(1, b + SPMI_NOTIFY_ACK);
 	(void)readl(b + SPMI_NOTIFY_ACK);
 	writel(enable, b + SPMI_NOTIFY_ENABLE);
-	local_irq_restore(flags);
+	raw_spin_unlock_irqrestore(&t6020_spmi_lock, flags);
 	return ret;
 }
 
@@ -374,7 +376,7 @@ static int t6020_pmu_spmi_read(struct t6020_sleep *t, u16 reg, u8 *buf, unsigned
 	if (!b || len < 1 || len > 4)
 		return -EINVAL;
 
-	local_irq_save(flags);
+	raw_spin_lock_irqsave(&t6020_spmi_lock, flags);
 	enable = readl(b + SPMI_NOTIFY_ENABLE);
 	writel(enable & ~SPMI_NOTIFY_REPLY, b + SPMI_NOTIFY_ENABLE);
 
@@ -408,7 +410,7 @@ out:
 	writel(1, b + SPMI_NOTIFY_ACK);
 	(void)readl(b + SPMI_NOTIFY_ACK);
 	writel(enable, b + SPMI_NOTIFY_ENABLE);
-	local_irq_restore(flags);
+	raw_spin_unlock_irqrestore(&t6020_spmi_lock, flags);
 	return ret;
 }
 
@@ -416,6 +418,8 @@ static void t6020_sleep_note(struct apple_sleep *c, u8 off, u8 val)
 {
 	if (off < 4)
 		t6020_pmu_spmi_write(t6020_sleep, T6020_PMU_CRUMB_REG + off, &val, 1);
+	else if (off >= 0x10 && off < 0x18)
+		t6020_pmu_spmi_write(t6020_sleep, 0x6000U + off, &val, 1);
 }
 
 static void t6020_crumb(struct t6020_sleep *t, u8 stage)
@@ -553,7 +557,13 @@ static int t6020_sleep_begin(struct apple_sleep *c)
 			 t->dry_words[9], t->dry_words[10], t->dry_words[11]);
 		return -EBUSY;
 	}
-	/* Record magic in +0 and stage 0x01 in +1 before sleep_pins_save() / device suspend. */
+	/* Record magic in +0, clear 0x6010..0x6017 tag, and stage 0x01 before device suspend. */
+	{
+		static const u8 z[4] = { 0 };
+
+		t6020_pmu_spmi_write(t, 0x6010, z, 4);
+		t6020_pmu_spmi_write(t, 0x6014, z, 4);
+	}
 	t6020_sleep_note(c, 0, PMU_NOTE_MAGIC);
 	t6020_sleep_note(c, 2, (u8)FIELD_GET(PS_ACTUAL, readl(c->ps + T6020_PS_GPIO)));
 	t6020_crumb(t, 0x01);

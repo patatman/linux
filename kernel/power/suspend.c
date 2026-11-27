@@ -31,6 +31,7 @@
 #include <linux/compiler.h>
 #include <linux/moduleparam.h>
 #include <linux/fs.h>
+#include <linux/soc/apple/sleep.h>
 
 #include "power.h"
 
@@ -424,8 +425,12 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 	if (error)
 		goto Platform_finish;
 
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x03, 0xff, NULL);
 	error = dpm_suspend_late(PMSG_SUSPEND);
 	if (error) {
+		if (pm_suspend_via_firmware())
+			apple_sleep_note_step(0x0d, (u8)(-error), NULL);
 		pr_err("late suspend of devices failed\n");
 		goto Platform_finish;
 	}
@@ -433,8 +438,12 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 	if (error)
 		goto Devices_early_resume;
 
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x06, 0xff, NULL);
 	error = dpm_suspend_noirq(PMSG_SUSPEND);
 	if (error) {
+		if (pm_suspend_via_firmware())
+			apple_sleep_note_step(0x0f, (u8)(-error), NULL);
 		pr_err("noirq suspend of devices failed\n");
 		goto Platform_early_resume;
 	}
@@ -450,6 +459,8 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 		goto Platform_wake;
 	}
 
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x07, 0xff, NULL);
 	error = pm_sleep_disable_secondary_cpus();
 	if (error || suspend_test(TEST_CPUS))
 		goto Enable_cpus;
@@ -459,6 +470,8 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 
 	system_state = SYSTEM_SUSPEND;
 
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x08, 0xff, NULL);
 	error = syscore_suspend();
 	if (!error) {
 		*wakeup = pm_wakeup_pending();

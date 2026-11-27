@@ -4880,6 +4880,24 @@ void apple_sleep_note_sub(u8 step)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_note_sub);
 
+void apple_sleep_note_step(u8 step, u8 detail, const char *tag)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	if (!s || !s->soc->ops->note || !READ_ONCE(sleep_pmu_notes))
+		return;
+	if (tag) {
+		int i;
+
+		for (i = 0; i < 8; i++)
+			sleep_note_at(s, 0x10 + i, tag[i] ? (u8)tag[i] : 0);
+	}
+	if (detail != 0xff)
+		sleep_note_at(s, 2, detail);
+	sleep_note(s, step);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_note_step);
+
 /*
  * The DRAM-kept wake writes each of these words and gives its switch 171 us to report closed.
  * A domain that went off with BUSY latched holds that poll until WD2 resets the SoC. The PMGR
@@ -6498,6 +6516,8 @@ static int apple_sleep_begin(suspend_state_t state)
 
 static void apple_sleep_end(void)
 {
+	if (pm_suspend_via_firmware() && !pm_resume_via_firmware())
+		sleep_note(apple_sleep, 0x0a);
 	WRITE_ONCE(sleep_deep_requested, false);
 	sleep_ans_late_release(true);
 	sleep_v27_scope_end();
@@ -6792,6 +6812,7 @@ static int apple_sleep_late_scope_begin(void)
 
 static void apple_sleep_late_scope_finish(void)
 {
+	sleep_note(apple_sleep, 0x09);
 	/* .finish also runs when noirq suspend fails before platform .wake. */
 	apple_sleep_smc_scope_end();
 	sleep_v27_scope_end();
@@ -6811,6 +6832,8 @@ static int apple_sleep_prepare(void)
 	sleep_note_at(s, 2, 0);
 	sleep_note_at(s, 3, ++attempts);
 	sleep_note(s, 0x02);
+	if (s->soc->ops->note && s->soc->untested && READ_ONCE(sleep_untested_commit))
+		apple_sleep_set_wd2(s, 30);
 
 	/* With an encoder's domain linked, genpd has it off once the encoders are. */
 	if (s->soc->has_ave && !s->ave_pd_owned)

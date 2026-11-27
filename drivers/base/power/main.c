@@ -37,6 +37,7 @@
 #include <linux/thermal.h>
 #include <linux/timer.h>
 #include <linux/nmi.h>
+#include <linux/soc/apple/sleep.h>
 
 #include "../base.h"
 #include "power.h"
@@ -1503,6 +1504,29 @@ static void async_suspend_noirq(void *data, async_cookie_t cookie);
  * The driver of @dev will not receive interrupts while this function is being
  * executed.
  */
+static void apple_dpm_tag(struct device *dev, char out[9])
+{
+	const char *name = dev_name(dev);
+	size_t len = name ? strlen(name) : 0;
+
+	memset(out, 0, 9);
+	if (!len)
+		return;
+	if (len > 6 && !strcmp(name + len - 6, ".iommu")) {
+		snprintf(out, 9, "%.4sdart", name);
+		return;
+	}
+	if (len > 8)
+		name += len - 8;
+	strscpy(out, name, 9);
+}
+
+static bool apple_dpm_is_pmgr_ps(struct device *dev)
+{
+	return dev->driver && dev->driver->name &&
+	       !strcmp(dev->driver->name, "apple-pmgr-pwrstate");
+}
+
 static void device_suspend_noirq(struct device *dev, pm_message_t state, bool async)
 {
 	pm_callback_t callback = NULL;
@@ -1545,8 +1569,22 @@ static void device_suspend_noirq(struct device *dev, pm_message_t state, bool as
 	}
 
 Run:
+	if (pm_suspend_via_firmware() && !READ_ONCE(async_error) && !apple_dpm_is_pmgr_ps(dev) &&
+	    ((dev->driver && dev->driver->pm && dev->driver->pm->suspend_noirq) ||
+	     (dev->bus && dev->bus->pm && dev->bus->pm->suspend_noirq))) {
+		char tag[9];
+
+		apple_dpm_tag(dev, tag);
+		apple_sleep_note_step(0x06, 0xff, tag);
+	}
 	error = dpm_run_callback(callback, dev, state, info);
 	if (error) {
+		if (pm_suspend_via_firmware() && !READ_ONCE(async_error)) {
+			char tag[9];
+
+			apple_dpm_tag(dev, tag);
+			apple_sleep_note_step(0x0f, (u8)(-error), tag);
+		}
 		WRITE_ONCE(async_error, error);
 		dpm_save_failed_dev(dev_name(dev));
 		pm_dev_err(dev, state, async ? " async noirq" : " noirq", error);
@@ -1713,6 +1751,12 @@ static void device_suspend_late(struct device *dev, pm_message_t state, bool asy
 		goto Complete;
 
 	if (pm_wakeup_pending()) {
+		if (pm_suspend_via_firmware() && !READ_ONCE(async_error)) {
+			char tag[9];
+
+			apple_dpm_tag(dev, tag);
+			apple_sleep_note_step(0x0d, 0xee, tag);
+		}
 		WRITE_ONCE(async_error, -EBUSY);
 		goto Complete;
 	}
@@ -1755,8 +1799,21 @@ static void device_suspend_late(struct device *dev, pm_message_t state, bool asy
 	}
 
 Run:
+	if (pm_suspend_via_firmware() && !READ_ONCE(async_error) && !apple_dpm_is_pmgr_ps(dev) &&
+	    dev->driver && dev->driver->pm && dev->driver->pm->suspend_late) {
+		char tag[9];
+
+		apple_dpm_tag(dev, tag);
+		apple_sleep_note_step(0x03, 0xff, tag);
+	}
 	error = dpm_run_callback(callback, dev, state, info);
 	if (error) {
+		if (pm_suspend_via_firmware() && !READ_ONCE(async_error)) {
+			char tag[9];
+
+			apple_dpm_tag(dev, tag);
+			apple_sleep_note_step(0x0d, (u8)(-error), tag);
+		}
 		WRITE_ONCE(async_error, error);
 		dpm_save_failed_dev(dev_name(dev));
 		pm_dev_err(dev, state, async ? " async late" : " late", error);
