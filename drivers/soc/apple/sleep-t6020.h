@@ -321,6 +321,9 @@ module_param(t6020_boot_irq0, bool, 0644);
 /* AFNC2_IOA and AFNC2_LS to auto power-gating too (macOS: 0x30f, actual 0 at its commit) */
 static bool t6020_fabric_extra;
 module_param(t6020_fabric_extra, bool, 0644);
+/* ms the boot core idles (no MMIO) before the pre-commit check, for auto power-gating to settle */
+static unsigned int t6020_fabric_wait_ms;
+module_param(t6020_fabric_wait_ms, uint, 0644);
 static u32 t6020_cluster_last_mask;
 
 static DEFINE_PER_CPU(u64, t6020_cyc_saved);
@@ -1275,6 +1278,8 @@ static void t6020_sleep_pre_commit(struct apple_sleep *c)
 		u8 idx[10], hdr[4] = { 0, 0xff, 0xff, 0x0c };
 		unsigned int n = 0, k;
 
+		if (READ_ONCE(t6020_fabric_wait_ms))
+			mdelay(min(READ_ONCE(t6020_fabric_wait_ms), 1000U));
 		memset(idx, 0xff, sizeof(idx));
 		for (k = 0; k < ARRAY_SIZE(t6020_macos_off); k++) {
 			void __iomem *b = t->moff[t6020_macos_off[k].page];
@@ -1294,7 +1299,8 @@ static void t6020_sleep_pre_commit(struct apple_sleep *c)
 			u32 ls = readl(t->ps_east + T6020_PSE_AFNC2_LS);
 			u32 lw1 = readl(t->ps_east + T6020_PSE_AFNC2_LW1);
 			u8 raw[8] = { ioa, ioa >> 24, ls, ls >> 24, lw1, lw1 >> 24,
-				      READ_ONCE(t6020_fabric_extra), 0x0d };
+				      READ_ONCE(t6020_fabric_extra) |
+				      (min(READ_ONCE(t6020_fabric_wait_ms), 127U) << 1), 0x0d };
 
 			t6020_pmu_spmi_write(t, 0x6018, idx, 4);
 			/* 0x601c: AFNC2 IOA, LS, LW1 power words (bits 7:0, 31:24), knob, 0x0d */
