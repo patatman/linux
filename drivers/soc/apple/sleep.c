@@ -5773,6 +5773,9 @@ static void apple_sleep_return(struct apple_sleep *s)
 {
 	int i;
 
+	/* T6020 S2R bring-up: wake-path breadcrumbs (0x7e entry, 0x7f secondaries back) */
+	sleep_note(s, 0x7e);
+
 	/*
 	 * The reset leaves the timer control at its EL2 default, without the event stream
 	 * or EL0's counter. The timer driver's CPU PM exit puts it back too, later.
@@ -5784,6 +5787,7 @@ static void apple_sleep_return(struct apple_sleep *s)
 	write_sysreg_s(s->siq_cfg, SYS_APL_SIQ_CFG_EL1);
 
 	spin_table_stop_finished();
+	sleep_note(s, 0x7f);
 	s->soc->ops->aic_restore();
 
 	s->soc->ops->wake(s);

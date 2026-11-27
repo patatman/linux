@@ -163,7 +163,8 @@
 
 /* WD1 / WD2 offsets in "wdt" (0x29e2c4000), T6020 apple_wdt layout */
 #define T6020_WDT_WD2_BITE		0x24
-#define T6020_WDT_RESUME_SECS		35
+/* 50 s: a reset timing fingerprint distinct from aura's 30 s PCIe guard and WD2's 60 s */
+#define T6020_WDT_RESUME_SECS		50
 
 static const u32 t6020_clkgen_offs[] = { 0x160, 0x168, 0x164, 0x158, 0x16c };
 static const u32 t6020_cluster_offs[] = {
@@ -1266,13 +1267,15 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 	int i, pass;
 	u32 v, w;
 
+	/* First Linux C on the wake path: proves aura handed back and cpu_resume ran */
+	t6020_crumb(t, 0x80);
 	t6020_sleep_cpu_restore(0);
 
 	t->wd2_found[0] = readl(c->wdt + WDT_WD2_CTL);
 	t->wd2_found[1] = readl(c->wdt + WDT_WD2_COUNT);
 	t->wd2_found[2] = readl(c->wdt + T6020_WDT_WD2_BITE);
 
-	/* Re-arm WD1 (35 s) over device resume until .end puts apple_wdt's back */
+	/* Re-arm WD1 (50 s) over device resume until .end puts apple_wdt's back */
 	apple_sleep_set_wd2(c, T6020_WDT_RESUME_SECS);
 	t6020_crumb(t, 0x81);
 
