@@ -57,6 +57,8 @@
 
 /* "ps-east" (pmgr_east 0x290280000) */
 #define T6020_PSE_AFNC2_LW1		0x178
+#define T6020_PSE_AFNC2_IOA		0x160
+#define T6020_PSE_AFNC2_LS		0x168
 #define T6020_PSE_APCIE_GP		0x198
 #define T6020_PSE_ANS2			0x1a8
 #define T6020_PSE_DISP0_SYS		0x1b0
@@ -277,6 +279,8 @@ struct t6020_sleep {
 	u32 amcc_saved[T6020_AMCC_PLANES][2];
 	u32 afr_saved, sio_saved, sio_cpu_saved;
 	u32 fabric_saved[3]; /* AFNC1_LW2 (ps), AFNC2_LW1 (ps_east), APCIE_GP_SYS (ps_east) */
+	u32 afnc2_saved[2];  /* AFNC2_IOA, AFNC2_LS (t6020_fabric_extra) */
+	bool afnc2_done;
 	u32 atc_saved[ARRAY_SIZE(t6020_atc_ps_offs)];
 	u32 aon_saved[ARRAY_SIZE(t6020_aon_mini_offs)];
 	u32 pmp_saved[ARRAY_SIZE(t6020_pmp_ps_offs)];
@@ -314,6 +318,9 @@ static unsigned int t6020_commit_wd1_secs;
 module_param(t6020_commit_wd1_secs, uint, 0644);
 static bool t6020_boot_irq0;
 module_param(t6020_boot_irq0, bool, 0644);
+/* AFNC2_IOA and AFNC2_LS to auto power-gating too (macOS: 0x30f, actual 0 at its commit) */
+static bool t6020_fabric_extra;
+module_param(t6020_fabric_extra, bool, 0644);
 static u32 t6020_cluster_last_mask;
 
 static DEFINE_PER_CPU(u64, t6020_cyc_saved);
@@ -1138,6 +1145,13 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	writel(T6020_FABRIC_SLEEP_VAL, c->ps + T6020_PS_AFNC1_LW2);
 	writel(T6020_FABRIC_SLEEP_VAL, t->ps_east + T6020_PSE_AFNC2_LW1);
 	writel(T6020_FABRIC_SLEEP_VAL, t->ps_east + T6020_PSE_APCIE_GP_SYS);
+	t->afnc2_done = READ_ONCE(t6020_fabric_extra);
+	if (t->afnc2_done) {
+		t->afnc2_saved[0] = readl(t->ps_east + T6020_PSE_AFNC2_IOA);
+		t->afnc2_saved[1] = readl(t->ps_east + T6020_PSE_AFNC2_LS);
+		writel(T6020_FABRIC_SLEEP_VAL, t->ps_east + T6020_PSE_AFNC2_LS);
+		writel(T6020_FABRIC_SLEEP_VAL, t->ps_east + T6020_PSE_AFNC2_IOA);
+	}
 	/* Once SEP has dropped its PS_AUTO floor (0x1000070f), write macOS's 0x1000030f */
 	v = readl(t->ps_east + T6020_PSE_SEP);
 	if ((v >> 24) == 0x10) {
@@ -1276,8 +1290,16 @@ static void t6020_sleep_pre_commit(struct apple_sleep *c)
 		hdr[0] = min(n, 255U);
 		t6020_pmu_spmi_write(t, 0x6024, hdr, 4);
 		if (!READ_ONCE(t6020_observe_ms)) {
+			u32 ioa = readl(t->ps_east + T6020_PSE_AFNC2_IOA);
+			u32 ls = readl(t->ps_east + T6020_PSE_AFNC2_LS);
+			u32 lw1 = readl(t->ps_east + T6020_PSE_AFNC2_LW1);
+			u8 raw[8] = { ioa, ioa >> 24, ls, ls >> 24, lw1, lw1 >> 24,
+				      READ_ONCE(t6020_fabric_extra), 0x0d };
+
 			t6020_pmu_spmi_write(t, 0x6018, idx, 4);
-			t6020_pmu_spmi_write(t, 0x601c, idx + 4, 4);
+			/* 0x601c: AFNC2 IOA, LS, LW1 power words (bits 7:0, 31:24), knob, 0x0d */
+			t6020_pmu_spmi_write(t, 0x601c, raw, 4);
+			t6020_pmu_spmi_write(t, 0x6020, raw + 4, 4);
 		}
 	}
 
@@ -1444,6 +1466,10 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 	/* Restore fabric, AFR, SIO and SIO_CPU saved words */
 	writel(t->fabric_saved[0] & ~PS_FLAGS, c->ps + T6020_PS_AFNC1_LW2);
 	writel(t->fabric_saved[1] & ~PS_FLAGS, t->ps_east + T6020_PSE_AFNC2_LW1);
+	if (t->afnc2_done) {
+		writel(t->afnc2_saved[0] & ~PS_FLAGS, t->ps_east + T6020_PSE_AFNC2_IOA);
+		writel(t->afnc2_saved[1] & ~PS_FLAGS, t->ps_east + T6020_PSE_AFNC2_LS);
+	}
 	writel(t->fabric_saved[2] & ~PS_FLAGS, t->ps_east + T6020_PSE_APCIE_GP_SYS);
 	writel(t->afr_saved & ~T6020_PS_RESTORE_CLEAR, t->ps_gfx + T6020_PSG_AFR);
 	writel(t->sio_saved & ~T6020_PS_RESTORE_CLEAR, t->ps_east + T6020_PSE_SIO);
