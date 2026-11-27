@@ -117,10 +117,6 @@
 /* AP wake block valid mask on word 8 (sources 256..262) */
 #define T6020_WAKE_LAST_WORD		0x0000007fU
 
-/* Cluster DVFS CLUSTER_PSTATE (ECPU0, PCPU0, PCPU1) */
-#define T6020_DVFS_APSC_DIS		BIT_ULL(23)
-#define T6020_DVFS_APSC_BUSY		BIT_ULL(7)
-
 /* AMCC error enable words across the 4 T6020 planes */
 #define T6020_AMCC_PLANES		4
 #define T6020_AMCC_DSID_AGE_OUT		BIT(26)
@@ -167,7 +163,6 @@
 
 /* WD1 / WD2 offsets in "wdt" (0x29e2c4000), T6020 apple_wdt layout */
 #define T6020_WDT_WD2_BITE		0x24
-#define T6020_WDT_COMMIT_SECS		45
 #define T6020_WDT_RESUME_SECS		35
 
 static const u32 t6020_clkgen_offs[] = { 0x160, 0x168, 0x164, 0x158, 0x16c };
@@ -180,12 +175,38 @@ static const u32 t6020_cluster_offs[] = {
 };
 /* Held display & USB domains lowered children-first before AFR/clocks */
 static const struct { u8 bank; u16 off; } t6020_held_ps[] = {
+	/* dispext0 leaves before cpu0/fe/sys */
+	{ T6020_BANK_PS,      0x398 }, /* DISPEXT0_DSC */
+	{ T6020_BANK_PS,      0x388 }, /* DISPEXT0_DP */
+	{ T6020_BANK_PS,      0x370 }, /* DISPEXT0_PPP */
+	{ T6020_BANK_PS,      0x368 }, /* DISPEXT0_GP2 */
+	{ T6020_BANK_PS,      0x360 }, /* DISPEXT0_GP1 */
+	{ T6020_BANK_PS,      0x358 }, /* DISPEXT0_GP0 */
+	{ T6020_BANK_PS,      0x350 }, /* DISPEXT0_BE */
 	{ T6020_BANK_PS,      T6020_PS_DISPEXT0_CPU0 },
 	{ T6020_BANK_PS,      T6020_PS_DISPEXT0_FE },
 	{ T6020_BANK_PS,      T6020_PS_DISPEXT0_SYS },
+	/* dispext1 leaves before cpu0/fe/sys */
+	{ T6020_BANK_PS,      0x380 }, /* DISPEXT1_DSC */
+	{ T6020_BANK_PS,      0x378 }, /* DISPEXT1_DP */
+	{ T6020_BANK_PS,      0x348 }, /* DISPEXT1_PPP */
+	{ T6020_BANK_PS,      0x340 }, /* DISPEXT1_GP2 */
+	{ T6020_BANK_PS,      0x338 }, /* DISPEXT1_GP1 */
+	{ T6020_BANK_PS,      0x330 }, /* DISPEXT1_GP0 */
+	{ T6020_BANK_PS,      0x328 }, /* DISPEXT1_BE */
 	{ T6020_BANK_PS,      T6020_PS_DISPEXT1_CPU0 },
 	{ T6020_BANK_PS,      T6020_PS_DISPEXT1_FE },
 	{ T6020_BANK_PS,      T6020_PS_DISPEXT1_SYS },
+	/* disp0 leaves before cpu0/fe/sys */
+	{ T6020_BANK_PS_EAST, 0x2d0 }, /* DISP0_BRC */
+	{ T6020_BANK_PS_EAST, 0x2c8 }, /* DISP0_BLC */
+	{ T6020_BANK_PS_EAST, 0x2c0 }, /* DISP0_PPP */
+	{ T6020_BANK_PS_EAST, 0x2b8 }, /* DISP0_GP2 */
+	{ T6020_BANK_PS_EAST, 0x2b0 }, /* DISP0_GP1 */
+	{ T6020_BANK_PS_EAST, 0x2a8 }, /* DISP0_GP0 */
+	{ T6020_BANK_PS_EAST, 0x2a0 }, /* DISP0_SPMI */
+	{ T6020_BANK_PS_EAST, 0x298 }, /* DISP0_SPI */
+	{ T6020_BANK_PS_EAST, 0x290 }, /* DISP0_BE */
 	{ T6020_BANK_PS_EAST, T6020_PSE_DISP0_CPU0 },
 	{ T6020_BANK_PS_EAST, T6020_PSE_DISP0_FE },
 	{ T6020_BANK_PS_EAST, T6020_PSE_DISP0_SYS },
@@ -202,12 +223,6 @@ static const u32 t6020_aon_mini_offs[] = {
 	T6020_PSM_ATC1_USB_AON, T6020_PSM_ATC2_USB_AON, T6020_PSM_ATC3_USB_AON, T6020_PSM_MSG,
 };
 static const u32 t6020_pmp_ps_offs[] = { T6020_PS_PMP, T6020_PS_PMS_SRAM };
-
-static const phys_addr_t t6020_dvfs_phys[3] = {
-	0x210e20020ULL, /* ECPU0 */
-	0x211e20020ULL, /* PCPU0 */
-	0x212e20020ULL, /* PCPU1 */
-};
 
 static const phys_addr_t t6020_amcc_phys[T6020_AMCC_PLANES] = {
 	0x200021000ULL,
@@ -239,7 +254,7 @@ struct t6020_sleep {
 	void __iomem *clkgen;
 	void __iomem *plloff;
 	void __iomem *mini_cfg;
-	void __iomem *dvfs[3];
+	void __iomem *pmp_req; /* 0x28e3c2000: PMP request (+0) / ack (+0x80) */
 	void __iomem *ed[3][4];
 	void __iomem *amcc[T6020_AMCC_PLANES];
 	void __iomem *asc_ctl[ARRAY_SIZE(t6020_asc_info)];
@@ -255,7 +270,6 @@ struct t6020_sleep {
 	u32 cluster_woke[3];
 	u32 clk_saved[ARRAY_SIZE(t6020_clkgen_offs)];
 	u32 pll_saved;
-	u64 dvfs_saved[3];
 	u32 amcc_saved[T6020_AMCC_PLANES][2];
 	u32 afr_saved, sio_saved, sio_cpu_saved;
 	u32 fabric_saved[3]; /* AFNC1_LW2 (ps), AFNC2_LW1 (ps_east), APCIE_GP_SYS (ps_east) */
@@ -267,6 +281,7 @@ struct t6020_sleep {
 	int sep_ret;
 	u32 wd2_found[3];
 	u8 commit_diag[4];
+	u8 commit_diag2[4];
 
 	bool returned;
 	bool dry_ran;
@@ -486,13 +501,11 @@ static int t6020_sleep_map_regs(struct apple_sleep *c)
 	/* Optional second SPMI controller (nub-spmi1). */
 	t->spmi1 = t6020_sleep_map(dev, "spmi1", SPMI_NOTIFY_ACK + 4);
 
-	/* Map cluster DVFS, external debug, AMCC error-enables, coprocessor ASCs, PCIe RC, and MCC drain pages. */
-	for (i = 0; i < ARRAY_SIZE(t6020_dvfs_phys); i++) {
+	/* Map PMP request/ack, external debug, AMCC error-enables, coprocessor ASCs, PCIe RC, and MCC drain pages. */
+	t->pmp_req = t6020_ioremap_phys(dev, 0x28e3c2000ULL, 0x84);
+	for (i = 0; i < 3; i++) {
 		unsigned int core;
 
-		t->dvfs[i] = t6020_ioremap_phys(dev, t6020_dvfs_phys[i], 8);
-		if (!t->dvfs[i])
-			return -ENOMEM;
 		for (core = 0; core < 4; core++)
 			t->ed[i][core] = t6020_ioremap_phys(dev,
 				T6020_ED_BASE + i * T6020_ED_CLUSTER_STRIDE +
@@ -779,6 +792,8 @@ asm(
 "	b.ne	3f\n"
 "	msr	s3_5_c14_c2_1, xzr\n"	/* CNTP_CTL_EL02 */
 "	msr	s3_5_c14_c3_1, xzr\n"	/* CNTV_CTL_EL02 */
+"	msr	s3_4_c14_c2_1, xzr\n"	/* CNTHP_CTL_EL2 */
+"	msr	s3_4_c14_c3_1, xzr\n"	/* CNTHV_CTL_EL2 */
 "3:	cbz	x2, 17f\n"
 "	msr	s3_5_c15_c6_0, x1\n"	/* ACC_OVRD (cluster-wide: last core only) */
 "17:	msr	s3_5_c15_c5_0, x0\n"	/* CYC_OVRD */
@@ -888,7 +903,9 @@ static void t6020_deep_wfi_arm(void)
 	cyc &= ~(T6020_CYC_OVRD_WFI_MODE | T6020_CYC_OVRD_DISABLE_WFI_RET |
 		 T6020_CYC_OVRD_FIQ_MODE | T6020_CYC_OVRD_IRQ_MODE);
 	cyc |= FIELD_PREP(T6020_CYC_OVRD_WFI_MODE, 3) |
-	       T6020_CYC_OVRD_DISABLE_WFI_RET;
+	       T6020_CYC_OVRD_DISABLE_WFI_RET |
+	       FIELD_PREP(T6020_CYC_OVRD_FIQ_MODE, 2) |
+	       FIELD_PREP(T6020_CYC_OVRD_IRQ_MODE, 2);
 
 	if (is_boot) {
 		t6020_edge_wait(READ_ONCE(t6020_expected_mask), 20);
@@ -1012,7 +1029,8 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 			continue;
 		writel(cur & ~T6020_PS_CLEAR, base + t6020_held_ps[i].off);
 		if (readl_poll_timeout_atomic(base + t6020_held_ps[i].off, v,
-					      !FIELD_GET(PS_ACTUAL, v), 1, 10000))
+					      !FIELD_GET(PS_ACTUAL, v), 1, 10000) &&
+		    held_stuck < 15)
 			held_stuck++;
 	}
 
@@ -1049,6 +1067,14 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	}
 	t6020_ps_lower_list(t->ps_mini, t6020_aon_mini_offs, t->aon_saved,
 			    ARRAY_SIZE(t6020_aon_mini_offs));
+	/* Sample PMP request/ack while PMS_SRAM is still powered */
+	if (t->pmp_req) {
+		t->commit_diag2[1] = (u8)(readl(t->pmp_req) >> 8);
+		t->commit_diag2[2] = (u8)(readl(t->pmp_req + 0x80) >> 8);
+	} else {
+		t->commit_diag2[1] = 0xff;
+		t->commit_diag2[2] = 0xff;
+	}
 	t6020_ps_lower_list(c->ps, t6020_pmp_ps_offs, t->pmp_saved,
 			    ARRAY_SIZE(t6020_pmp_ps_offs));
 
@@ -1110,6 +1136,9 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	writel(t->eacc_saved & ~T6020_CLUSTER_NIBBLE, c->cluster + T6020_CLUSTER_EACC);
 	t->commit_diag[0] = (held_stuck & 0x0f) | (disp0_halted << 4) | ((cl_stuck & 0x07) << 5);
 	t->commit_diag[1] = ps_stuck;
+	t->commit_diag2[0] = (u8)readl(c->cluster + T6020_CLUSTER_DISPLAY);
+	t->commit_diag2[3] = (u8)(FIELD_GET(PS_ACTUAL, readl(c->ps + T6020_PS_PCPM0)) |
+				  (FIELD_GET(PS_ACTUAL, readl(c->ps + T6020_PS_PCPM1)) << 4));
 
 	/* 8. ClkGen-SOC park and PLL off mode */
 	for (i = 0; i < ARRAY_SIZE(t6020_clkgen_offs); i++) {
@@ -1136,18 +1165,15 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		writel(t->amcc_saved[i][1] & ~T6020_AMCC_UNEXP_RT_HIT_DIR, t->amcc[i] + 8);
 	}
 
-	/* 10. Disable cluster APSC (DVFS) on ECPU0, PCPU0, PCPU1 */
-	for (i = 0; i < ARRAY_SIZE(t->dvfs); i++) {
-		u64 dv;
-
-		t->dvfs_saved[i] = readq(t->dvfs[i]);
-		writeq(t->dvfs_saved[i] | T6020_DVFS_APSC_DIS, t->dvfs[i]);
-		readq_poll_timeout_atomic(t->dvfs[i], dv, !(dv & T6020_DVFS_APSC_BUSY), 1, 10000);
-	}
+	/*
+	 * Note: do NOT set DVFS APSC_DIS before secondaries sleep — on T6020
+	 * (Aurora-DeepIdle R20) disabling cluster APSC freezes non-lead cores
+	 * and breaks the S2R commit / WD2 reset machinery (R56A..R61R keep it off).
+	 */
 
 	t6020_crumb(t, 0x72);
 
-	/* 11. Filtered MCC/SLC drain, PMP DVFS idle, AOP GPIO IRQ clear, error-handler zeros */
+	/* 10. Filtered MCC/SLC drain, PMP DVFS idle, AOP GPIO IRQ clear, error-handler zeros */
 	for (i = 0; i < ARRAY_SIZE(t6020_mem_writes); i++) {
 		void __iomem *reg = t->mem_pages[t6020_mem_writes[i].page] +
 				    t6020_mem_writes[i].off;
@@ -1160,15 +1186,18 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	dsb(sy);
 
 	/*
-	 * 12. Disarm WD0; arm WD1 (via wdt_wd1) for 45 s as the commit/wake
-	 *     safety watchdog (leaving hardware-owned WD2 untouched, and
-	 *     satisfying aura's wdt_s2r_guard_enter() on RVBAR wake).
+	 * 11. Disarm both WD0 and WD1 before commit (macOS / PSCI_S2R_WD1OFF):
+	 *     the S2R timer write automatically loads hardware WD2 (60 s) as
+	 *     the commit safety net, and aura's wdt_s2r_guard_enter() borrows
+	 *     WD1 again on RVBAR wake until t6020_sleep_wake() arms it.
 	 */
 	writel(0, c->wdt + WDT_WD0_CTL);
 	writel(0, c->wdt + WDT_WD0_COUNT);
-	apple_sleep_set_wd2(c, T6020_WDT_COMMIT_SECS);
+	writel(0, c->wdt + WDT_WD1_CTL);
+	writel(0, c->wdt + WDT_WD1_COUNT);
 
 	t6020_pmu_spmi_write(t, 0x6008, t->commit_diag, 4);
+	t6020_pmu_spmi_write(t, 0x6014, t->commit_diag2, 4);
 	t6020_crumb(t, 0x73);
 }
 
@@ -1262,18 +1291,11 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 	t->cluster_woke[1] = readl(c->cluster + T6020_CLUSTER_PACC0);
 	t->cluster_woke[2] = readl(c->cluster + T6020_CLUSTER_PACC1);
 
-	/* 3. CPM power gates, DVFS APSC, and AMCC error enables */
+	/* 3. CPM power gates and AMCC error enables */
 	writel(PWRGATE_ON, c->pwrgate + T6020_PWRGATE_CPM0);
 	writel(PWRGATE_ON, c->pwrgate + T6020_PWRGATE_CPM1);
 	writel(PWRGATE_ON, c->pwrgate + T6020_PWRGATE_CPM2);
 	dsb(sy);
-	for (i = 0; i < ARRAY_SIZE(t->dvfs); i++) {
-		u64 dv = readq(t->dvfs[i]);
-
-		writeq((dv & ~T6020_DVFS_APSC_DIS) | (t->dvfs_saved[i] & T6020_DVFS_APSC_DIS),
-		       t->dvfs[i]);
-		readq_poll_timeout_atomic(t->dvfs[i], dv, !(dv & T6020_DVFS_APSC_BUSY), 1, 10000);
-	}
 	for (i = 0; i < T6020_AMCC_PLANES; i++) {
 		writel(t->amcc_saved[i][0], t->amcc[i]);
 		writel(t->amcc_saved[i][1], t->amcc[i] + 8);
