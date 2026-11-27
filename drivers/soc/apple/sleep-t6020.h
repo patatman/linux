@@ -294,6 +294,23 @@ static struct t6020_sleep *t6020_sleep;
 /* Per-cluster last-core edge barrier (ACC_OVRD is cluster-wide on T6020, R55A..R61R). */
 static atomic_t t6020_edge_ready[16] __aligned(64);
 static u32 t6020_expected_mask;
+
+/*
+ * Bring-up knobs, settable per test run through /sys/module/apple_sleep/parameters:
+ *  t6020_observe_ms: after releasing the secondaries the boot core waits this long,
+ *    then records which cores reached their deep WFI and the CPU complex, cluster
+ *    and commit states in PMU scratch 0x600c/0x6018/0x601c/0x6020 (crumb 0x75)
+ *    before taking its own WFI. The SPMI traffic may spoil the sleep itself.
+ *  t6020_commit_wd1_secs: 0 disarms WD1 at the commit (macOS); N keeps WD1 armed
+ *    for N s through it, as Aura's PSCI suspend dog in Aurora-DeepIdle R56C..R61R.
+ *  t6020_boot_irq0: the boot core keeps CYC_OVRD IRQ/FIQ_MODE 0 (DeepIdle image 102).
+ */
+static unsigned int t6020_observe_ms;
+module_param(t6020_observe_ms, uint, 0644);
+static unsigned int t6020_commit_wd1_secs;
+module_param(t6020_commit_wd1_secs, uint, 0644);
+static bool t6020_boot_irq0;
+module_param(t6020_boot_irq0, bool, 0644);
 static u32 t6020_cluster_last_mask;
 
 static DEFINE_PER_CPU(u64, t6020_cyc_saved);
@@ -618,13 +635,13 @@ static int t6020_sleep_begin(struct apple_sleep *c)
 			 t->dry_words[9], t->dry_words[10], t->dry_words[11]);
 		return -EBUSY;
 	}
-	/* Record magic in +0, clear 0x6008..0x6017 diagnostics/tag, and stage 0x01. */
+	/* Record magic in +0, clear 0x6008..0x6023 diagnostics/tag/observer, and stage 0x01. */
 	{
 		static const u8 z[4] = { 0 };
+		u16 r;
 
-		t6020_pmu_spmi_write(t, 0x6008, z, 4);
-		t6020_pmu_spmi_write(t, 0x6010, z, 4);
-		t6020_pmu_spmi_write(t, 0x6014, z, 4);
+		for (r = 0x6008; r <= 0x6020; r += 4)
+			t6020_pmu_spmi_write(t, r, z, 4);
 	}
 	t6020_sleep_note(c, 0, PMU_NOTE_MAGIC);
 	t6020_sleep_note(c, 2, (u8)FIELD_GET(PS_ACTUAL, readl(c->ps + T6020_PS_GPIO)));
@@ -907,6 +924,8 @@ static void t6020_deep_wfi_arm(void)
 	       T6020_CYC_OVRD_DISABLE_WFI_RET |
 	       FIELD_PREP(T6020_CYC_OVRD_FIQ_MODE, 2) |
 	       FIELD_PREP(T6020_CYC_OVRD_IRQ_MODE, 2);
+	if (is_boot && READ_ONCE(t6020_boot_irq0))
+		cyc &= ~(T6020_CYC_OVRD_FIQ_MODE | T6020_CYC_OVRD_IRQ_MODE);
 
 	if (is_boot) {
 		t6020_edge_wait(READ_ONCE(t6020_expected_mask), 20);
@@ -1194,8 +1213,12 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	 */
 	writel(0, c->wdt + WDT_WD0_CTL);
 	writel(0, c->wdt + WDT_WD0_COUNT);
-	writel(0, c->wdt + WDT_WD1_CTL);
-	writel(0, c->wdt + WDT_WD1_COUNT);
+	if (READ_ONCE(t6020_commit_wd1_secs)) {
+		apple_sleep_set_wd2(c, min(READ_ONCE(t6020_commit_wd1_secs), 170U));
+	} else {
+		writel(0, c->wdt + WDT_WD1_CTL);
+		writel(0, c->wdt + WDT_WD1_COUNT);
+	}
 
 	t6020_pmu_spmi_write(t, 0x6008, t->commit_diag, 4);
 	t6020_pmu_spmi_write(t, 0x6014, t->commit_diag2, 4);
@@ -1259,6 +1282,46 @@ static void t6020_sleep_post_timer(struct apple_sleep *c)
 	udelay(T6020_POST_TIMER_US);
 	writel(1, c->commit);
 	dsb(sy);
+}
+
+static void t6020_sleep_post_release(struct apple_sleep *c)
+{
+	struct t6020_sleep *t = t6020_sleep;
+	unsigned int ms = READ_ONCE(t6020_observe_ms);
+	u32 ready = 0, exp = READ_ONCE(t6020_expected_mask);
+	u8 b[4];
+	int i;
+
+	if (!ms)
+		return;
+	mdelay(min(ms, 2000U));
+	for (i = 0; i < 16; i++)
+		if (atomic_read_acquire(&t6020_edge_ready[i]))
+			ready |= BIT(i);
+
+	/* 0x600c: secondaries at their WFI edge, against those expected (cluster*4+core) */
+	b[0] = ready; b[1] = ready >> 8; b[2] = exp; b[3] = exp >> 8;
+	t6020_pmu_spmi_write(t, 0x600c, b, 4);
+	/* 0x6018: ECPM | PCPM0 << 4 actual, PCPM1 actual, commit word, EACC cluster */
+	b[0] = FIELD_GET(PS_ACTUAL, readl(c->ps + T6020_PS_ECPM)) |
+	       (FIELD_GET(PS_ACTUAL, readl(c->ps + T6020_PS_PCPM0)) << 4);
+	b[1] = FIELD_GET(PS_ACTUAL, readl(c->ps + T6020_PS_PCPM1));
+	b[2] = readl(c->commit);
+	b[3] = readl(c->cluster + T6020_CLUSTER_EACC);
+	t6020_pmu_spmi_write(t, 0x6018, b, 4);
+	/* 0x601c: PACC0, PACC1 clusters, CPM0/CPM1 power gates (low bytes) */
+	b[0] = readl(c->cluster + T6020_CLUSTER_PACC0);
+	b[1] = readl(c->cluster + T6020_CLUSTER_PACC1);
+	b[2] = readl(c->pwrgate + T6020_PWRGATE_CPM0);
+	b[3] = readl(c->pwrgate + T6020_PWRGATE_CPM1);
+	t6020_pmu_spmi_write(t, 0x601c, b, 4);
+	/* 0x6020: CPM2 gate, the wait, knobs (wd1 secs, boot_irq0), observer magic */
+	b[0] = readl(c->pwrgate + T6020_PWRGATE_CPM2);
+	b[1] = min(ms, 255U);
+	b[2] = min(READ_ONCE(t6020_commit_wd1_secs), 127U) | (READ_ONCE(t6020_boot_irq0) ? 0x80 : 0);
+	b[3] = 0x0b;
+	t6020_pmu_spmi_write(t, 0x6020, b, 4);
+	t6020_crumb(t, 0x75);
 }
 
 static void t6020_sleep_wake(struct apple_sleep *c)
@@ -1424,6 +1487,7 @@ static const struct apple_sleep_ops t6020_sleep_ops = {
 	.commit_regs = t6020_sleep_commit_regs,
 	.pre_commit = t6020_sleep_pre_commit,
 	.post_timer = t6020_sleep_post_timer,
+	.post_release = t6020_sleep_post_release,
 	.wake = t6020_sleep_wake,
 	.finish = t6020_sleep_finish,
 	.cpu_prepare = t6020_sleep_cpu_prepare,

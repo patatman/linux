@@ -623,6 +623,8 @@ struct apple_sleep_ops {
 	int (*check)(struct apple_sleep *s);
 	/* Optional traffic strictly after timer, before AIC/release/DEEP. */
 	void (*post_timer)(struct apple_sleep *s);
+	/* Optional: boot core, after the secondaries' release, before its own deep WFI */
+	void (*post_release)(struct apple_sleep *s);
 	/* The dry run's list: does macOS have this ps word off at its commit? */
 	bool (*macos_off_at_commit)(u32 offset);
 	/* Optional SoC-specific PMU scratch note (e.g. Maverick PMU 0x6004..0x6007). */
@@ -5514,6 +5516,8 @@ static int apple_sleep_commit(unsigned long unused)
 		mdelay(s->soc->boot_wfi_delay_ms);
 	if (s->soc->ops->last_mile == t8142_last_mile && READ_ONCE(sleep_post_commit_ms))
 		t8142_post_commit_probe(s, READ_ONCE(sleep_post_commit_ms));
+	if (s->soc->ops->post_release)
+		s->soc->ops->post_release(s);
 	sleep_boot_wfi(s);
 }
 
