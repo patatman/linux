@@ -331,6 +331,12 @@ module_param(t6020_fabric_wait_ms, uint, 0644);
  * mismatches from there on (capped at 255), 0x600f = 0x0e, 0x6018..0x6023 = the first twelve
  * as index - start (ff: none); with t6020_diff_vals, six pairs of (index - start, our byte).
  */
+/* As Aurora-DeepIdle's working mask (0xc16dcb3f): no SPMI notify enable write, only the acks */
+static bool t6020_no_spmi_notify;
+module_param(t6020_no_spmi_notify, bool, 0644);
+/* ATC0_USB stays on, as macOS has it at its commit (0xff) */
+static bool t6020_keep_atc0_usb;
+module_param(t6020_keep_atc0_usb, bool, 0644);
 static int t6020_diff_start = -1;
 module_param(t6020_diff_start, int, 0644);
 static bool t6020_diff_vals;
@@ -1074,6 +1080,9 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 
 		if ((cur & 0xff) == 0)
 			continue;
+		if (READ_ONCE(t6020_keep_atc0_usb) && t6020_held_ps[i].bank == T6020_BANK_PS_MINI &&
+		    t6020_held_ps[i].off == T6020_PSM_ATC0_USB)
+			continue;
 		writel(cur & ~T6020_PS_CLEAR, base + t6020_held_ps[i].off);
 		if (readl_poll_timeout_atomic(base + t6020_held_ps[i].off, v,
 					      !FIELD_GET(PS_ACTUAL, v), 1, 10000) &&
@@ -1354,13 +1363,15 @@ static void t6020_sleep_pre_commit(struct apple_sleep *c)
 	t6020_crumb(t, 0x74);
 	writel(U32_MAX, t->spmi + SPMI_NOTIFY_ACK);
 	(void)readl(t->spmi + SPMI_NOTIFY_ACK);
-	writel(T6020_SPMI_NOTIFY_SLEEP, t->spmi + SPMI_NOTIFY_ENABLE);
+	if (!READ_ONCE(t6020_no_spmi_notify))
+		writel(T6020_SPMI_NOTIFY_SLEEP, t->spmi + SPMI_NOTIFY_ENABLE);
 	writel(U32_MAX, t->spmi + SPMI_NOTIFY_ACK);
 	(void)readl(t->spmi + SPMI_NOTIFY_ACK);
 	if (t->spmi1) {
 		writel(U32_MAX, t->spmi1 + SPMI_NOTIFY_ACK);
 		(void)readl(t->spmi1 + SPMI_NOTIFY_ACK);
-		writel(T6020_SPMI_NOTIFY_SLEEP, t->spmi1 + SPMI_NOTIFY_ENABLE);
+		if (!READ_ONCE(t6020_no_spmi_notify))
+			writel(T6020_SPMI_NOTIFY_SLEEP, t->spmi1 + SPMI_NOTIFY_ENABLE);
 		writel(U32_MAX, t->spmi1 + SPMI_NOTIFY_ACK);
 		(void)readl(t->spmi1 + SPMI_NOTIFY_ACK);
 	}

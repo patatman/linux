@@ -845,10 +845,26 @@ static void apple_smc_write_mbse(struct apple_smc *smc, smc_key value)
 		dev_err(smc->dev, "Failed to issue MBSE = %p4ch: %d\n", &value, ret);
 }
 
+/*
+ * T6020 bring-up: WKTP = 2 right after slpw, as macOS and Aurora-DeepIdle's working J414s
+ * series send it (its R62J reset 65 s after the commit without it and the wake mask, R62K
+ * slept with both). Back to 0 at .complete. A knob so a run can leave it out.
+ */
+static bool t6020_wktp = true;
+module_param(t6020_wktp, bool, 0644);
+static bool t6020_wktp_set;
+
 static void apple_smc_sleep_warn(struct apple_smc *smc)
 {
 	apple_smc_write_mbse(smc, SMC_KEY(slpw));
 	smc->sleep_warned = true;
+	if (!smc->sleep_policy && READ_ONCE(t6020_wktp) &&
+	    of_machine_is_compatible("apple,t6020")) {
+		int ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 2);
+
+		t6020_wktp_set = !ret;
+		dev_info(smc->dev, "T6020 sleep: WKTP = 2: %d\n", ret);
+	}
 }
 
 static int apple_smc_notice_idle(struct apple_smc *smc)
@@ -1703,6 +1719,10 @@ static void apple_smc_complete(struct device *dev)
 		return; /* Keep warning, policy and ownership for diagnosis/recovery. */
 	}
 	smc->sleep_warn_late = false;
+	if (t6020_wktp_set) {
+		t6020_wktp_set = false;
+		apple_smc_write_u8(smc, SMC_KEY(WKTP), 0);
+	}
 	if (smc->sleep_warned) {
 		if (smc->sleep_policy) {
 			int ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
