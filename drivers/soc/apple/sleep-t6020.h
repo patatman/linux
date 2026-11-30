@@ -272,9 +272,12 @@ struct t6020_sleep {
 	void __iomem *asc_outbox[ARRAY_SIZE(t6020_asc_info)];
 	void __iomem *pcie_rc0; /* 0x59e008000 */
 	void __iomem *pcie_rc1; /* 0x59c000400 */
+	void __iomem *apq;      /* 0x59c008000: PCIe APQ (+0x14, +0x2bc) */
 	void __iomem *aon;       /* 0x29e5c0000: MPMGR_AON S2R state machine */
 	void __iomem *state_cnt; /* 0x29e2c8000: PMGR AON state counters (+0x100) */
 	void __iomem *mem_pages[ARRAY_SIZE(t6020_mem_pages)];
+	u32 apq_saved[2];
+	bool apq_done;
 
 	/* Saved pre-commit state for wake restoration */
 	u32 ps_snap[ARRAY_SIZE(t6020_ps_table)];
@@ -363,6 +366,9 @@ module_param(t6020_no_spmi_notify, bool, 0644);
 /* ATC0_USB stays on, as macOS has it at its commit (0xff) */
 static bool t6020_keep_atc0_usb;
 module_param(t6020_keep_atc0_usb, bool, 0644);
+/* Aura 130 image 125: quiesce PCIe APQ (0x59c008014/0x59c0082bc) before AON/PMP */
+static bool t6020_apq;
+module_param(t6020_apq, bool, 0644);
 static int t6020_diff_start = -1;
 module_param(t6020_diff_start, int, 0644);
 static bool t6020_diff_vals;
@@ -608,6 +614,7 @@ static int t6020_sleep_map_regs(struct apple_sleep *c)
 	t->pcie_rc1 = t6020_ioremap_phys(dev, 0x59c000400ULL, 4);
 	if (!t->pcie_rc0 || !t->pcie_rc1)
 		return -ENOMEM;
+	t->apq = t6020_ioremap_phys(dev, 0x59c008000ULL, 0x300);
 	/* Diagnostic-only mappings for the P1-core-0 in-flight observer (non-fatal if absent) */
 	t->aon = t6020_ioremap_phys(dev, 0x29e5c0000ULL, 0x5000);
 	t->state_cnt = t6020_ioremap_phys(dev, 0x29e2c8000ULL, 0x1000);
@@ -1006,9 +1013,10 @@ static void t6020_p1_observe(struct apple_sleep *c, struct t6020_sleep *t, unsig
 	u64 t0 = read_sysreg(cntpct_el0);
 	u64 wait_ms = clamp(ms, 500U, 15000U);
 	u32 cnt0[7] = { 0 };
+	u32 wd1_cnt0, wd1_cnt1, wd1_delta;
 	u8 f0, f1, f2, wake_cnt = 0, first_wake = 0xff;
 	u8 state_mask = 0x80, ecore_mask = 0, rtc_ctrl = 0xff, rtc_ev = 0xff;
-	u8 wd2_ctl, wd2_left, macoff_on = 0;
+	u8 wd1_ctl, wd2_ctl, wd2_left, macoff_on = 0;
 	u16 ready = 0;
 	u32 wd2_cnt, wd2_bite, aon_4008 = 0;
 	u8 b[4];
@@ -1026,6 +1034,7 @@ static void t6020_p1_observe(struct apple_sleep *c, struct t6020_sleep *t, unsig
 	while (read_sysreg(cntpct_el0) - t0 < (50ULL * freq) / 1000ULL)
 		cpu_relax();
 	f0 = t6020_p1_obs_flags(c, NULL, NULL);
+	wd1_cnt0 = readl(c->wdt + WDT_WD1_COUNT);
 	if (t->state_cnt) {
 		for (i = 0; i < 7; i++)
 			cnt0[i] = readl(t->state_cnt + 0x100 + 16 * (42 + 2 * i) + 8);
@@ -1038,6 +1047,9 @@ static void t6020_p1_observe(struct apple_sleep *c, struct t6020_sleep *t, unsig
 	while (read_sysreg(cntpct_el0) - t0 < (wait_ms * freq) / 1000ULL)
 		cpu_relax();
 	f2 = t6020_p1_obs_flags(c, &wake_cnt, &first_wake);
+	wd1_ctl = readl(c->wdt + WDT_WD1_CTL);
+	wd1_cnt1 = readl(c->wdt + WDT_WD1_COUNT);
+	wd1_delta = (wd1_cnt1 - wd1_cnt0) >> 19; /* ~45.8 ticks/sec at 24 MHz */
 
 	if (t->state_cnt) {
 		for (i = 0; i < 7; i++) {
@@ -1134,8 +1146,8 @@ static void t6020_p1_observe(struct apple_sleep *c, struct t6020_sleep *t, unsig
 	b[3] = readl(c->commit);
 	t6020_pmu_spmi_write(t, 0x6020, b, 4);
 
-	b[0] = readl(c->ps + T6020_PS_ECPM);
-	b[1] = readl(c->ps + T6020_PS_PCPM0);
+	b[0] = wd1_ctl;
+	b[1] = wd1_delta > 255U ? 255U : (u8)wd1_delta;
 	b[2] = macoff_on;
 	b[3] = 0x7a;
 	t6020_pmu_spmi_write(t, 0x6024, b, 4);
@@ -1379,6 +1391,17 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		writel(0U, t->pcie_rc0 + 4);
 		writel(0xc0f00010U, t->pcie_rc1);
 		dsb(sy);
+	}
+	t->apq_done = false;
+	if (READ_ONCE(t6020_apq) && t->apq) {
+		t->apq_saved[0] = readl(t->apq + 0x14);
+		t->apq_saved[1] = readl(t->apq + 0x2bc);
+		writel(1, t->apq + 0x14);
+		writel(1, t->apq + 0x2bc);
+		writel(2, t->apq + 0x2bc);
+		writel(4, t->apq + 0x2bc);
+		dsb(sy);
+		t->apq_done = true;
 	}
 	t6020_ps_lower_list(t->ps_mini, t6020_aon_mini_offs, t->aon_saved,
 			    ARRAY_SIZE(t6020_aon_mini_offs));
@@ -1810,6 +1833,12 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 	writel(t->afr_saved & ~T6020_PS_RESTORE_CLEAR, t->ps_gfx + T6020_PSG_AFR);
 	writel(t->sio_saved & ~T6020_PS_RESTORE_CLEAR, t->ps_east + T6020_PSE_SIO);
 	writel(t->sio_cpu_saved & ~T6020_PS_RESTORE_CLEAR, t->ps_east + T6020_PSE_SIO_CPU);
+	if (t->apq_done && t->apq) {
+		writel(t->apq_saved[1], t->apq + 0x2bc);
+		writel(t->apq_saved[0], t->apq + 0x14);
+		dsb(sy);
+		t->apq_done = false;
+	}
 
 	/* 5. Restore SEP power word (clears DEV_DISABLE left by real power cut) */
 	t->sep_found = readl(t->ps_east + T6020_PSE_SEP);
