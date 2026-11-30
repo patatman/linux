@@ -300,6 +300,7 @@ struct t6020_sleep {
 	u32 wd2_found[3];
 	u32 spmi_vec_saved[T6020_SPMI_VEC_WORDS];
 	bool spmi_vec_armed;
+	bool pmu_stage_written;
 	u8 commit_diag[4];
 	u8 commit_diag2[4];
 
@@ -369,6 +370,9 @@ module_param(t6020_keep_atc0_usb, bool, 0644);
 /* Aura 130 image 125: quiesce PCIe APQ (0x59c008014/0x59c0082bc) before AON/PMP */
 static bool t6020_apq;
 module_param(t6020_apq, bool, 0644);
+/* Write Maverick PMU boot-stage (0x6001) = 0x50 at commit, 0x51 at wake, 0x30 at finish */
+static bool t6020_pmu_stage;
+module_param(t6020_pmu_stage, bool, 0644);
 static int t6020_diff_start = -1;
 module_param(t6020_diff_start, int, 0644);
 static bool t6020_diff_vals;
@@ -1590,6 +1594,13 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		}
 	}
 	t6020_crumb(t, 0x74);
+	t->pmu_stage_written = false;
+	if (READ_ONCE(t6020_pmu_stage)) {
+		u8 stage = 0x50;
+
+		t6020_pmu_spmi_write(t, 0x6001, &stage, 1);
+		t->pmu_stage_written = true;
+	}
 	/*
 	 * Ack and re-enable the PMU RTC alarm SPMI vector (bit 2 on nub-spmi0), which
 	 * apple_spmi_suspend_noirq() masked across all peripheral sources, so rtcwake
@@ -1742,6 +1753,11 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 
 	/* First Linux C on the wake path: proves aura handed back and cpu_resume ran */
 	t6020_crumb(t, 0x80);
+	if (t->pmu_stage_written) {
+		u8 stage = 0x51;
+
+		t6020_pmu_spmi_write(t, 0x6001, &stage, 1);
+	}
 	t6020_sleep_cpu_restore(0);
 
 	t->wd2_found[0] = readl(c->wdt + WDT_WD2_CTL);
@@ -1877,6 +1893,12 @@ static void t6020_sleep_finish(struct apple_sleep *c)
 		return;
 	t->returned = false;
 	t6020_crumb(t, 0x85);
+	if (t->pmu_stage_written) {
+		u8 stage = 0x30;
+
+		t6020_pmu_spmi_write(t, 0x6001, &stage, 1);
+		t->pmu_stage_written = false;
+	}
 	dev_info(c->dev,
 		 "wake complete: clusters E %#x P0 %#x P1 %#x, ps restored %u (left %u), sep %#x -> %#x (%d), wd2 ctl=%#x cnt=%#x alarm=%#x\n",
 		 t->cluster_woke[0], t->cluster_woke[1], t->cluster_woke[2],

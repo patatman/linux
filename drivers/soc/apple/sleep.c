@@ -1819,19 +1819,25 @@ module_param_named(j813_smc_late, sleep_j813_smc_late, bool, 0444);
 MODULE_PARM_DESC(j813_smc_late,
 		 "TEST ONLY: J813 final SMC sleep notice after peer stops");
 
+static bool t6020_smc_defer = true;
+module_param(t6020_smc_defer, bool, 0644);
+MODULE_PARM_DESC(t6020_smc_defer,
+		 "TEST ONLY: defer gen-1 SMC WKTP/slpa/AP-IDLE until after peer stops");
+
 bool apple_sleep_smc_defer_notice(void)
 {
 	if (!apple_sleep || !pm_suspend_via_firmware())
 		return false;
 	if (apple_sleep->soc->smc_gen1_keys)
-		return true;
+		return READ_ONCE(t6020_smc_defer);
 	return READ_ONCE(sleep_j813_smc_late) && of_machine_is_compatible("apple,j813");
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_defer_notice);
 
 bool apple_sleep_smc_gen1_keys(void)
 {
-	return apple_sleep && apple_sleep->soc->smc_gen1_keys && pm_suspend_via_firmware();
+	return apple_sleep && apple_sleep->soc->smc_gen1_keys &&
+	       READ_ONCE(t6020_smc_defer) && pm_suspend_via_firmware();
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_gen1_keys);
 
