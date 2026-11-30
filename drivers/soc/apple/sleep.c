@@ -819,6 +819,10 @@ struct apple_sleep_soc {
 	 * bit 2), which apple_wdt also drives: the one it had is put back at .end.
 	 */
 	bool wdt_wd1;
+	/* The SMC gets WKTP before slpa (gen 1, deferred after SEP and peer stops). */
+	bool smc_gen1_keys;
+	/* ops->commit_regs stops the parked cores itself, in place of the stop ahead of it. */
+	bool commit_stops_cpus;
 };
 
 struct apple_sleep {
@@ -1817,10 +1821,19 @@ MODULE_PARM_DESC(j813_smc_late,
 
 bool apple_sleep_smc_defer_notice(void)
 {
-	return apple_sleep && READ_ONCE(sleep_j813_smc_late) &&
-		of_machine_is_compatible("apple,j813") && pm_suspend_via_firmware();
+	if (!apple_sleep || !pm_suspend_via_firmware())
+		return false;
+	if (apple_sleep->soc->smc_gen1_keys)
+		return true;
+	return READ_ONCE(sleep_j813_smc_late) && of_machine_is_compatible("apple,j813");
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_defer_notice);
+
+bool apple_sleep_smc_gen1_keys(void)
+{
+	return apple_sleep && apple_sleep->soc->smc_gen1_keys && pm_suspend_via_firmware();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_smc_gen1_keys);
 
 int apple_sleep_smc_register(struct device *dev,
 		int (*late_notice)(void *data, u64 *sent, u64 *ack), void *data)
@@ -5469,7 +5482,8 @@ static int apple_sleep_commit(unsigned long unused)
 					is_kernel_in_hyp_mode() && READ_ONCE(sleep_el1_wfi) >= 2);
 		spin_table_release_stopped();
 	}
-	s->cpus_stop_ret = spin_table_stop_parked();
+	if (!s->soc->commit_stops_cpus)
+		s->cpus_stop_ret = spin_table_stop_parked();
 	if (early)
 		udelay(SLEEP_EARLY_WFI_SETTLE_US);
 
@@ -6032,7 +6046,13 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		step = "coprocessor checks";
 		ret = apple_sleep_coprocs_check(s);
 	}
-	if (!ret && !s->soc->ops->commit_notice) {
+	if (!ret && !s->soc->ops->commit_notice && apple_sleep_smc_defer_notice()) {
+		/* The notice comes after SEP's stop, where it can't refuse: its lane is held. */
+		step = "SMC scope";
+		if (!s->smc.dev || !s->smc.late_notice || !s->smc.saved_ops || !s->smc.held)
+			ret = -EBUSY;
+	}
+	if (!ret && !s->soc->ops->commit_notice && !apple_sleep_smc_defer_notice()) {
 		step = "SMC notice";
 		ret = apple_sleep_smc_late_notice(s);
 	}
@@ -6083,6 +6103,11 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		ret = s->soc->ops->commit_notice(s);
 		if (ret)
 			panic("Apple committed SMC notice failed after peer stop: %d", ret);
+	} else if (apple_sleep_smc_defer_notice()) {
+		/* Gen 1: the SMC hears last, after SEP and the other coprocessors stopped. */
+		ret = apple_sleep_smc_late_notice(s);
+		if (ret)
+			panic("Apple SMC sleep notice failed after peer stop: %d", ret);
 	}
 	if (!s->soc->regions)
 		apple_sleep_usb_down(s);

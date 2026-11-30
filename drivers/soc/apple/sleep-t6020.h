@@ -114,6 +114,10 @@
 #define T6020_SPMI_RSP			0x08
 #define T6020_SPMI_TX_EMPTY		BIT(8)
 #define T6020_SPMI_RX_EMPTY		BIT(24)
+#define T6020_SPMI_VEC_ENABLE		0x20
+#define T6020_SPMI_VEC_ACK		0x60
+#define T6020_SPMI_VEC_WORDS		8
+#define T6020_SPMI_VEC_RTC		BIT(2)
 #define T6020_SPMI_NOTIFY_SLEEP		0x2000001U
 
 /* AP wake block valid mask on word 8 (sources 256..262) */
@@ -289,6 +293,8 @@ struct t6020_sleep {
 	u32 ps_restored, ps_left;
 	int sep_ret;
 	u32 wd2_found[3];
+	u32 spmi_vec_saved[T6020_SPMI_VEC_WORDS];
+	bool spmi_vec_armed;
 	u8 commit_diag[4];
 	u8 commit_diag2[4];
 
@@ -1320,6 +1326,17 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		}
 	}
 	t6020_crumb(t, 0x74);
+	/*
+	 * Ack and re-enable the PMU RTC alarm SPMI vector (bit 2 on nub-spmi0), which
+	 * apple_spmi_suspend_noirq() masked across all peripheral sources, so rtcwake
+	 * reaches NUB.SPMI0Sw3IRQ (as on T6000 #3534 and T8112 #3647).
+	 */
+	for (i = 0; i < T6020_SPMI_VEC_WORDS; i++)
+		t->spmi_vec_saved[i] = readl(t->spmi + T6020_SPMI_VEC_ENABLE + 4 * i);
+	writel(T6020_SPMI_VEC_RTC, t->spmi + T6020_SPMI_VEC_ACK);
+	writel(t->spmi_vec_saved[0] | T6020_SPMI_VEC_RTC, t->spmi + T6020_SPMI_VEC_ENABLE);
+	t->spmi_vec_armed = true;
+
 	writel(U32_MAX, t->spmi + SPMI_NOTIFY_ACK);
 	(void)readl(t->spmi + SPMI_NOTIFY_ACK);
 	if (!READ_ONCE(t6020_no_spmi_notify))
@@ -1361,6 +1378,14 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		writel(0, c->wdt + WDT_WD1_CTL);
 		writel(0, c->wdt + WDT_WD1_COUNT);
 	}
+
+	/*
+	 * 12. Issue CPU_START_STOP to the held secondaries here, right before the S2R
+	 *     timer commit (matching Aura 130 psci.c:2048 and T6000 #3534 commit_stops_cpus),
+	 *     rather than ahead of commit_regs().
+	 */
+	c->cpus_stop_ret = spin_table_stop_parked();
+	udelay(2000);
 }
 
 /*
@@ -1462,6 +1487,12 @@ static void t6020_sleep_wake(struct apple_sleep *c)
 	/* Re-arm WD1 (50 s) over device resume until .end puts apple_wdt's back */
 	apple_sleep_set_wd2(c, clamp(READ_ONCE(t6020_resume_wd1_secs), 5U, 170U));
 	t6020_crumb(t, 0x81);
+
+	if (t->spmi_vec_armed) {
+		for (i = 0; i < T6020_SPMI_VEC_WORDS; i++)
+			writel(t->spmi_vec_saved[i], t->spmi + T6020_SPMI_VEC_ENABLE + 4 * i);
+		t->spmi_vec_armed = false;
+	}
 
 	/* 1. Restore PLL & ClkGen */
 	writel(t->pll_saved, t->plloff);
@@ -1627,6 +1658,8 @@ static const struct apple_sleep_soc t6020_sleep_soc = {
 	.early_context = true,
 	.untested = true,
 	.wdt_wd1 = true,
+	.smc_gen1_keys = true,
+	.commit_stops_cpus = true,
 	.boot_wfi_delay_ms = 0,
 	.ops = &t6020_sleep_ops,
 	/* No machine: J414s/J416s come in 10-core and 12-core M2 Pro bins. */

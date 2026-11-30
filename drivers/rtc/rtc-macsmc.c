@@ -45,6 +45,8 @@ struct macsmc_rtc {
 	struct nvmem_cell *alarm_ctrl;
 	struct nvmem_cell *alarm_value;
 	struct nvmem_cell *alarm_mask;
+	/* T602x: the event is a byte of its own, bit 0, cleared by writing 1 */
+	struct nvmem_cell *alarm_event;
 	struct mutex alarm_lock;
 	u32 alarm_secs;
 };
@@ -209,6 +211,50 @@ static int macsmc_rtc_offset_secs(struct macsmc_rtc *rtc, s64 *secs)
 }
 
 /*
+ * The control byte as the alarm code sees it. With a separate event cell
+ * (T602x) the event bit is taken from there. The control byte's own bit 1 is
+ * then a "fired" latch the PMU sets with the event: while it is set a later
+ * alarm clears the enable bit at its second but raises no event and no
+ * interrupt, so every write clears it.
+ */
+static int macsmc_rtc_read_ctrl(struct macsmc_rtc *rtc, u8 *ctrl)
+{
+	u8 ev;
+	int ret;
+
+	ret = macsmc_rtc_read_u8(rtc->alarm_ctrl, ctrl);
+	if (ret || !rtc->alarm_event)
+		return ret;
+	ret = macsmc_rtc_read_u8(rtc->alarm_event, &ev);
+	if (ret)
+		return ret;
+	*ctrl &= ~RTC_CTRL_ALARM_EVENT;
+	if (ev & BIT(0))
+		*ctrl |= RTC_CTRL_ALARM_EVENT;
+	return 0;
+}
+
+static int macsmc_rtc_write_ctrl(struct macsmc_rtc *rtc, u8 ctrl)
+{
+	u8 cur;
+	int ret;
+
+	if (!rtc->alarm_event)
+		return macsmc_rtc_write_u8(rtc->alarm_ctrl, ctrl);
+	if (ctrl & RTC_CTRL_ALARM_EVENT) {
+		ret = macsmc_rtc_write_u8(rtc->alarm_event, BIT(0));
+		if (ret)
+			return ret;
+	}
+	ret = macsmc_rtc_read_u8(rtc->alarm_ctrl, &cur);
+	if (ret)
+		return ret;
+	cur &= ~(RTC_CTRL_ALARM_EN | RTC_CTRL_ALARM_EVENT);
+	return macsmc_rtc_write_u8(rtc->alarm_ctrl,
+				   cur | (ctrl & RTC_CTRL_ALARM_EN));
+}
+
+/*
  * Arm the alarm at counter second @secs, or disarm it if @secs is 0. The
  * other bits of the control byte are kept. A latched event is cleared by
  * writing it back, so the event bit is written as 1 only to clear it.
@@ -219,11 +265,11 @@ static int macsmc_rtc_program_alarm(struct macsmc_rtc *rtc, u32 secs)
 	u8 ctrl;
 	int ret;
 
-	ret = macsmc_rtc_read_u8(rtc->alarm_ctrl, &ctrl);
+	ret = macsmc_rtc_read_ctrl(rtc, &ctrl);
 	if (ret)
 		return ret;
 	if (ctrl & RTC_CTRL_ALARM_EVENT) {
-		ret = macsmc_rtc_write_u8(rtc->alarm_ctrl, ctrl);
+		ret = macsmc_rtc_write_ctrl(rtc, ctrl);
 		if (ret)
 			return ret;
 	}
@@ -233,9 +279,9 @@ static int macsmc_rtc_program_alarm(struct macsmc_rtc *rtc, u32 secs)
 		ret = macsmc_rtc_write_u8(rtc->alarm_mask, 1);
 		if (ret)
 			return ret;
-		return macsmc_rtc_write_u8(rtc->alarm_ctrl,
-					   (ctrl & ~RTC_CTRL_ALARM_EN) |
-					   RTC_CTRL_MONITOR);
+		return macsmc_rtc_write_ctrl(rtc,
+					     (ctrl & ~RTC_CTRL_ALARM_EN) |
+					     RTC_CTRL_MONITOR);
 	}
 
 	ret = nvmem_cell_write(rtc->alarm_value, &val, sizeof(val));
@@ -244,8 +290,8 @@ static int macsmc_rtc_program_alarm(struct macsmc_rtc *rtc, u32 secs)
 	ret = macsmc_rtc_write_u8(rtc->alarm_mask, 0);
 	if (ret)
 		return ret;
-	return macsmc_rtc_write_u8(rtc->alarm_ctrl, ctrl | RTC_CTRL_ALARM_EN |
-				   RTC_CTRL_MONITOR);
+	return macsmc_rtc_write_ctrl(rtc, ctrl | RTC_CTRL_ALARM_EN |
+				     RTC_CTRL_MONITOR);
 }
 
 static int macsmc_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
@@ -263,7 +309,7 @@ static int macsmc_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 		return ret;
 
 	mutex_lock(&rtc->alarm_lock);
-	ret = macsmc_rtc_read_u8(rtc->alarm_ctrl, &ctrl);
+	ret = macsmc_rtc_read_ctrl(rtc, &ctrl);
 	if (ret)
 		goto out;
 	p = nvmem_cell_read(rtc->alarm_value, &len);
@@ -327,7 +373,7 @@ static irqreturn_t macsmc_rtc_alarm_irq(int irq, void *data)
 	u8 ctrl;
 
 	mutex_lock(&rtc->alarm_lock);
-	if (macsmc_rtc_read_u8(rtc->alarm_ctrl, &ctrl) ||
+	if (macsmc_rtc_read_ctrl(rtc, &ctrl) ||
 	    !(ctrl & RTC_CTRL_ALARM_EVENT)) {
 		mutex_unlock(&rtc->alarm_lock);
 		return IRQ_NONE;
@@ -370,6 +416,9 @@ static int macsmc_rtc_init_alarm(struct platform_device *pdev,
 	rtc->alarm_ctrl = macsmc_rtc_cell_optional(dev, "rtc_ctrl");
 	rtc->alarm_value = macsmc_rtc_cell_optional(dev, "rtc_alarm");
 	rtc->alarm_mask = macsmc_rtc_cell_optional(dev, "rtc_alarm_mask");
+	rtc->alarm_event = macsmc_rtc_cell_optional(dev, "rtc_alarm_event");
+	if (IS_ERR(rtc->alarm_event))
+		return PTR_ERR(rtc->alarm_event);
 	if (IS_ERR(rtc->alarm_ctrl))
 		return PTR_ERR(rtc->alarm_ctrl);
 	if (IS_ERR(rtc->alarm_value))

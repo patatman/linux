@@ -635,6 +635,16 @@ static const struct apple_smc_wake_reason apple_smc_j714s_wake_reasons[] = {
 	{ 43, "USB2_plug" }, { 44, "USB2_wake" }, { 45, "aupo" }, { 48, "rtc" }, { }
 };
 
+/* Whether the device tree has the sleep controller @compatible and leaves it enabled. */
+static bool apple_smc_sleep_controller_available(const char *compatible)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, compatible);
+	bool available = np && of_device_is_available(np);
+
+	of_node_put(np);
+	return available;
+}
+
 static int apple_smc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -660,6 +670,10 @@ static int apple_smc_probe(struct platform_device *pdev)
 		smc->wake_reasons = apple_smc_j714s_wake_reasons;
 	/* J813's late notice needs the bounded, IRQ-independent transport too. */
 	if (of_machine_is_compatible("apple,j813"))
+		smc->saved_enabled = true;
+	/* As does T6020's gen-1 deferred SMC notice, when its sleep controller is enabled. */
+	if (of_device_is_compatible(dev->of_node, "apple,t6020-smc") &&
+	    apple_smc_sleep_controller_available("apple,t6020-sleep"))
 		smc->saved_enabled = true;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
@@ -858,13 +872,11 @@ static void apple_smc_sleep_warn(struct apple_smc *smc)
 {
 	apple_smc_write_mbse(smc, SMC_KEY(slpw));
 	smc->sleep_warned = true;
-	if (!smc->sleep_policy && READ_ONCE(t6020_wktp) &&
+	if (!smc->sleep_policy && !apple_sleep_smc_gen1_keys() && READ_ONCE(t6020_wktp) &&
 	    of_machine_is_compatible("apple,t6020")) {
 		int ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 2);
 
 		t6020_wktp_set = !ret;
-		/* PMU scratch 0x600d: a2 = the SMC took WKTP = 2, ae = it refused */
-		apple_sleep_note_sub(ret ? 0xae : 0xa2);
 		dev_info(smc->dev, "T6020 sleep: WKTP = 2: %d\n", ret);
 	}
 }
@@ -1234,7 +1246,8 @@ static int apple_smc_saved_drain(struct apple_smc *smc)
 	return -ENOBUFS;
 }
 
-static int apple_smc_saved_write_u32(struct apple_smc *smc, smc_key key, u32 value)
+static int apple_smc_saved_write(struct apple_smc *smc, smc_key key, const void *buf,
+				 size_t size)
 {
 	u64 msg;
 	int ret;
@@ -1250,10 +1263,10 @@ static int apple_smc_saved_write_u32(struct apple_smc *smc, smc_key key, u32 val
 	if (ret)
 		return ret;
 	/* Guard precedes the copy. Timeout keeps both this ID and this SRAM. */
-	memcpy_toio(smc->shmem.iomem, &value, sizeof(value));
+	memcpy_toio(smc->shmem.iomem, buf, size);
 	smc->msg_id = (smc->msg_id + 1) & 0xf;
 	msg = FIELD_PREP(SMC_MSG, SMC_MSG_WRITE_KEY) |
-		FIELD_PREP(SMC_SIZE, sizeof(value)) |
+		FIELD_PREP(SMC_SIZE, size) |
 		FIELD_PREP(SMC_ID, smc->msg_id) | FIELD_PREP(SMC_DATA, key);
 	smp_store_release(&smc->saved_pending, true);
 	ret = apple_rtkit_m5_saved_send(smc->rtk, msg);
@@ -1268,6 +1281,11 @@ static int apple_smc_saved_write_u32(struct apple_smc *smc, smc_key key, u32 val
 		return -EIO;
 	/* The existing write_u32 callers require a zero-length write ACK. */
 	return FIELD_GET(SMC_SIZE, smc->cmd_ret) ? -EPROTO : 0;
+}
+
+static int apple_smc_saved_write_u32(struct apple_smc *smc, smc_key key, u32 value)
+{
+	return apple_smc_saved_write(smc, key, &value, sizeof(value));
 }
 
 static u64 apple_smc_saved_stamp(void)
@@ -1556,14 +1574,27 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 		return -EINVAL;
 
 	smc->saved_committed = true;
+	/* Gen 1 (T8103/T6000/T6020): WKTP = 2 between slpw and slpa, after peers stop. */
+	if (apple_sleep_smc_gen1_keys() && READ_ONCE(t6020_wktp)) {
+		u8 wktp = 2;
+
+		ret = apple_smc_saved_write(smc, SMC_KEY(WKTP), &wktp, sizeof(wktp));
+		if (ret)
+			goto out;
+		t6020_wktp_set = true;
+	}
 	ret = apple_smc_saved_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
 	if (ret)
 		goto out;
 	mdelay(SMC_SLEEP_ARM_MS);
 	smc->ap_notified = true;
 	ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
-	if (!ret)
+	if (!ret) {
+		/* Gen 1: drain notifications the SMC posted with its AP idle answer. */
+		if (apple_sleep_smc_gen1_keys())
+			apple_smc_saved_drain(smc);
 		mdelay(SMC_SLEEP_IDLE_MS);
+	}
 out:
 	smc->saved_notice_error = ret;
 	return ret;
