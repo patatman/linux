@@ -863,6 +863,15 @@ enum Ep7 {
     Always,
 }
 
+/// T6020: PMP's 1 MiB SRAM does not survive a power-cutting S2R; save and
+/// restore the full region around the sleep so the firmware restarts warm.
+const HW_CFG_T6020: PmpHwConfig = PmpHwConfig {
+    dma_mask: None,
+    check_bootargs_uuid: false,
+    coreanalytics: Ep7::No,
+    sram_backup: Some((0, 0x100000)),
+};
+
 const HW_CFG_DEFAULT: PmpHwConfig = PmpHwConfig {
     dma_mask: None,
     check_bootargs_uuid: false,
@@ -933,6 +942,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,t8142-pmp-v2"), &HW_CFG_T8142),
         (of::DeviceId::new(c"apple,t6041-pmp-v2"), &HW_CFG_T6041),
         (of::DeviceId::new(c"apple,t6050-pmp-v2"), &HW_CFG_T6050),
+        (of::DeviceId::new(c"apple,t6020-pmp-v2"), &HW_CFG_T6020),
         (of::DeviceId::new(c"apple,t6000-pmp-v2"), &HW_CFG_DEFAULT),
     ]
 );
