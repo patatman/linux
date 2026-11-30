@@ -1601,10 +1601,42 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		t6020_pmu_spmi_write(t, 0x6001, &stage, 1);
 		t->pmu_stage_written = true;
 	}
+
 	/*
-	 * Ack and re-enable the PMU RTC alarm SPMI vector (bit 2 on nub-spmi0), which
-	 * apple_spmi_suspend_noirq() masked across all peripheral sources, so rtcwake
-	 * reaches NUB.SPMI0Sw3IRQ (as on T6000 #3534 and T8112 #3647).
+	 * Flush kernel .data/.bss and per-CPU areas to PoC BEFORE t6020_mem_writes()
+	 * drains MCC/SLC/DCS so no bulk cache-clean traffic crosses MCC afterwards.
+	 */
+	{
+		bool pcore = t6020_is_pcore();
+		u64 hid4_orig = t6020_read_hid4(pcore);
+
+		t6020_write_hid4(pcore, hid4_orig & ~T6020_HID4_DC_MASK);
+		t8132_clean_ram();
+		t6020_write_hid4(pcore, hid4_orig);
+	}
+
+	/* 10. Filtered MCC/SLC drain, PMP DVFS idle, AOP GPIO IRQ clear, error-handler zeros */
+	for (i = 0; i < ARRAY_SIZE(t6020_mem_writes); i++) {
+		void __iomem *reg = t->mem_pages[t6020_mem_writes[i].page] +
+				    t6020_mem_writes[i].off;
+
+		if (t6020_mem_writes[i].size == 8)
+			writeq(t6020_mem_writes[i].val, reg);
+		else
+			writel((u32)t6020_mem_writes[i].val, reg);
+	}
+	dsb(sy);
+
+	/*
+	 * 11. Issue CPU_START_STOP to the held secondaries right after mem_writes
+	 *     (matching Aura 130 psci.c:2048).
+	 */
+	c->cpus_stop_ret = spin_table_stop_parked();
+	udelay(2000);
+
+	/*
+	 * 12. Ack/enable PMU RTC SPMI vector (bit 2) and quiet nub-spmi0/1 notify
+	 *     IRQs right before WD disarm and commit (matching Aura 130 psci.c:2119).
 	 */
 	for (i = 0; i < T6020_SPMI_VEC_WORDS; i++)
 		t->spmi_vec_saved[i] = readl(t->spmi + T6020_SPMI_VEC_ENABLE + 4 * i);
@@ -1626,21 +1658,10 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		writel(U32_MAX, t->spmi1 + SPMI_NOTIFY_ACK);
 		(void)readl(t->spmi1 + SPMI_NOTIFY_ACK);
 	}
-
-	/* 10. Filtered MCC/SLC drain, PMP DVFS idle, AOP GPIO IRQ clear, error-handler zeros */
-	for (i = 0; i < ARRAY_SIZE(t6020_mem_writes); i++) {
-		void __iomem *reg = t->mem_pages[t6020_mem_writes[i].page] +
-				    t6020_mem_writes[i].off;
-
-		if (t6020_mem_writes[i].size == 8)
-			writeq(t6020_mem_writes[i].val, reg);
-		else
-			writel((u32)t6020_mem_writes[i].val, reg);
-	}
 	dsb(sy);
 
 	/*
-	 * 11. Disarm both WD0 and WD1 before commit (macOS / PSCI_S2R_WD1OFF):
+	 * 13. Disarm both WD0 and WD1 right before commit (Aura 130 psci.c:2134):
 	 *     the S2R timer write automatically loads hardware WD2 (60 s) as
 	 *     the commit safety net, and aura's wdt_s2r_guard_enter() borrows
 	 *     WD1 again on RVBAR wake until t6020_sleep_wake() arms it.
@@ -1653,14 +1674,6 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		writel(0, c->wdt + WDT_WD1_CTL);
 		writel(0, c->wdt + WDT_WD1_COUNT);
 	}
-
-	/*
-	 * 12. Issue CPU_START_STOP to the held secondaries here, right before the S2R
-	 *     timer commit (matching Aura 130 psci.c:2048 and T6000 #3534 commit_stops_cpus),
-	 *     rather than ahead of commit_regs().
-	 */
-	c->cpus_stop_ret = spin_table_stop_parked();
-	udelay(2000);
 }
 
 /*
@@ -1683,7 +1696,6 @@ static void t6020_sleep_pre_commit(struct apple_sleep *c)
 	}
 
 	t6020_write_hid4(pcore, hid4_orig & ~T6020_HID4_DC_MASK);
-	t8132_clean_ram();
 	if (c->mbox)
 		dcache_clean_poc((unsigned long)c->mbox, (unsigned long)(c->mbox + 1));
 	dcache_clean_poc((unsigned long)t6020_pac_saved,
