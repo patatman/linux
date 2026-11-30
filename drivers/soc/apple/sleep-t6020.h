@@ -311,8 +311,11 @@ struct t6020_sleep {
 
 static struct t6020_sleep *t6020_sleep;
 
-/* Per-cluster last-core edge barrier (ACC_OVRD is cluster-wide on T6020, R55A..R61R). */
-static atomic_t t6020_edge_ready[16] __aligned(64);
+/* Per-cluster last-core edge barrier (one 64B cache line per CPU to avoid false sharing). */
+struct t6020_edge_slot {
+	atomic_t v;
+} __aligned(64);
+static struct t6020_edge_slot t6020_edge_ready[16];
 static atomic_t t6020_boot_at_wfi __aligned(64);
 static u32 t6020_expected_mask;
 
@@ -362,8 +365,11 @@ module_param(t6020_fabric_wait_ms, uint, 0644);
  */
 static unsigned int t6020_resume_wd1_secs = T6020_WDT_RESUME_SECS;
 module_param(t6020_resume_wd1_secs, uint, 0644);
-static bool t6020_no_spmi_notify;
+static bool t6020_no_spmi_notify = true;
 module_param(t6020_no_spmi_notify, bool, 0644);
+/* Skip t6020_held_ps pre-lowering to match Aura 130 0xc16dcb3f (PSCI_S2R_HELD=0) */
+static bool t6020_skip_held_ps = true;
+module_param(t6020_skip_held_ps, bool, 0644);
 /* ATC0_USB stays on, as macOS has it at its commit (0xff) */
 static bool t6020_keep_atc0_usb;
 module_param(t6020_keep_atc0_usb, bool, 0644);
@@ -541,10 +547,8 @@ static void t6020_sleep_note(struct apple_sleep *c, u8 off, u8 val)
 	if (off < 4)
 		t6020_pmu_spmi_write(t6020_sleep, T6020_PMU_CRUMB_REG + off, &val, 1);
 	else if (off == 4) {	/* apple_sleep_note_sub(): a peer driver's own step */
-		/* Preserve SMC WKTP result (0xa2/0xae) in 0x600d so coproc_stop's 0 cannot wipe it. */
-		u16 reg = (val == 0xa2 || val == 0xae) ? 0x600d : 0x600c;
-
-		t6020_pmu_spmi_write(t6020_sleep, reg, &val, 1);
+		/* Avoid iBoot-wiped 0x600d; write to safe persistent 0x600c. */
+		t6020_pmu_spmi_write(t6020_sleep, 0x600c, &val, 1);
 	} else if (off >= 0x10 && off < 0x18)
 		t6020_pmu_spmi_write(t6020_sleep, 0x6000U + off, &val, 1);
 }
@@ -798,35 +802,18 @@ static __always_inline void t6020_write_hid4(bool pcore, u64 val)
 
 /*
  * void t6020_cpu_off(u64 cyc_ovrd, u64 acc_ovrd, u64 cluster_last):
- * A core's last instructions. Temporarily clears EHID4/HID4 DISABLE_DC_MVA |
- * DISABLE_DC_SW_L2_OPS, turns off SCTLR_EL1.C, cleans+invalidates L1 (dc cisw),
- * and ONLY when cluster_last != 0 cleans+invalidates shared L2 (dc cisw) and
- * writes cluster-wide ACC_OVRD (T6020 ACC_OVRD is cluster-wide; non-last cores
- * must leave shared L2 and ACC_OVRD untouched until siblings are in WFI).
- * Stops timers, writes CYC_OVRD, clears IPI_SR, and enters WFI. Never returns.
+ * A core's last instructions (Aura 130 parity: keep SCTLR.C=1 and EHID4/HID4
+ * untouched, clean+invalidate L1 via dc cisw, let cluster-wide ACC_OVRD
+ * DIS_L2_FLUSH=2 hardware-flush L2 on the last core in each cluster).
+ * Stops timers, writes ACC_OVRD (last core only) and CYC_OVRD, clears IPI_SR,
+ * and enters WFI. Never returns.
  */
 asm(
 "	.pushsection .text, \"ax\"\n"
 "	.type	t6020_cpu_off, %function\n"
 "t6020_cpu_off:\n"
 "	msr	daifset, #0xf\n"
-"	mrs	x3, mpidr_el1\n"
-"	mov	x4, #(1 << 11)\n"
-"	orr	x4, x4, #(1 << 44)\n"
-"	tst	x3, #(1 << 16)\n"
-"	b.ne	10f\n"
-"	mrs	x3, s3_0_c15_c4_1\n"	/* EHID4 (E-core) */
-"	bic	x3, x3, x4\n"
-"	msr	s3_0_c15_c4_1, x3\n"
-"	b	11f\n"
-"10:	mrs	x3, s3_0_c15_c4_0\n"	/* HID4 (P-core) */
-"	bic	x3, x3, x4\n"
-"	msr	s3_0_c15_c4_0, x3\n"
-"11:	isb\n"
-"	mrs	x3, sctlr_el1\n"
-"	bic	x3, x3, #(1 << 2)\n"
-"	msr	sctlr_el1, x3\n"
-"	isb\n"
+"	dsb	sy\n"
 "	mrs	x12, id_aa64mmfr2_el1\n"
 "	ubfx	x12, x12, #20, #4\n"	/* CCIDX */
 /* L1 D-cache clean + invalidate by set/way */
@@ -851,34 +838,6 @@ asm(
 "	b.ge	2b\n"
 "	subs	x5, x5, #1\n"
 "	b.ge	1b\n"
-"	dsb	sy\n"
-"	isb\n"
-/* Only the last core in a cluster cleans+invalidates shared L2 and writes ACC_OVRD */
-"	cbz	x2, 16f\n"
-"	mov	x3, #2\n"
-"	msr	csselr_el1, x3\n"
-"	isb\n"
-"	mrs	x3, ccsidr_el1\n"
-"	and	x4, x3, #7\n"
-"	add	x4, x4, #4\n"
-"	cbnz	x12, 14f\n"
-"	ubfx	x5, x3, #3, #10\n"
-"	ubfx	x6, x3, #13, #15\n"
-"	b	15f\n"
-"14:	ubfx	x5, x3, #3, #21\n"
-"	ubfx	x6, x3, #32, #24\n"
-"15:	clz	w7, w5\n"
-"	mov	x11, #2\n"
-"21:	mov	x8, x6\n"
-"22:	lsl	x9, x5, x7\n"
-"	lsl	x10, x8, x4\n"
-"	orr	x9, x9, x10\n"
-"	orr	x9, x9, x11\n"
-"	dc	cisw, x9\n"
-"	subs	x8, x8, #1\n"
-"	b.ge	22b\n"
-"	subs	x5, x5, #1\n"
-"	b.ge	21b\n"
 "	dsb	sy\n"
 "	isb\n"
 "16:	msr	cntp_ctl_el0, xzr\n"
@@ -945,7 +904,7 @@ static void t6020_edge_wait(u32 mask, unsigned int timeout_ms)
 		for (j = 0; j < 16; j++) {
 			if (!(mask & BIT(j)))
 				continue;
-			if (!atomic_read_acquire(&t6020_edge_ready[j])) {
+			if (!atomic_read_acquire(&t6020_edge_ready[j].v)) {
 				all = false;
 				break;
 			}
@@ -1040,8 +999,12 @@ static void t6020_p1_observe(struct apple_sleep *c, struct t6020_sleep *t, unsig
 	f0 = t6020_p1_obs_flags(c, NULL, NULL);
 	wd1_cnt0 = readl(c->wdt + WDT_WD1_COUNT);
 	if (t->state_cnt) {
-		for (i = 0; i < 7; i++)
-			cnt0[i] = readl(t->state_cnt + 0x100 + 16 * (42 + 2 * i) + 8);
+		for (i = 0; i < 7; i++) {
+			void __iomem *cfg = t->state_cnt + 0x100 + 16 * (42 + 2 * i);
+
+			writel(readl(cfg) | 0x4U, cfg);
+			cnt0[i] = readl(cfg + 8);
+		}
 	}
 
 	while (read_sysreg(cntpct_el0) - t0 < (300ULL * freq) / 1000ULL)
@@ -1067,7 +1030,7 @@ static void t6020_p1_observe(struct apple_sleep *c, struct t6020_sleep *t, unsig
 	if (atomic_read_acquire(&t6020_boot_at_wfi))
 		ready |= BIT(0);
 	for (i = 1; i < 16; i++)
-		if (atomic_read_acquire(&t6020_edge_ready[i]))
+		if (atomic_read_acquire(&t6020_edge_ready[i].v))
 			ready |= BIT(i);
 
 	for (i = 0; i < 4; i++)
@@ -1196,12 +1159,10 @@ static void t6020_deep_wfi_arm(void)
 	if (is_p1_obs)
 		t6020_p1_observe(apple_sleep, t6020_sleep, READ_ONCE(t6020_p1_observe_ms));
 
-	if (t6020_sleep && cluster < 3 && core < 4 && t6020_sleep->ed[cluster][core]) {
-		writel_relaxed(0xc5acce55U, t6020_sleep->ed[cluster][core] + 0xfb0);
-		writel_relaxed(0, t6020_sleep->ed[cluster][core] + 0x310);
-		dsb(sy);
-	}
-
+	/*
+	 * Aura 130 parity (0xc16dcb3f: PSCI_S2R_EDPRCR=0): strictly zero MMIO
+	 * (no EDLAR/EDPRCR writes) after Commit 2.
+	 */
 	write_sysreg_s(0, SYS_APL_PMCR0_T6020);
 
 	acc &= ~(T6020_ACC_OVRD_PWR_DN_SRM | T6020_ACC_OVRD_DIS_L2_FLUSH |
@@ -1235,13 +1196,13 @@ static void t6020_deep_wfi_arm(void)
 			t6020_edge_wait(sibs, 10);
 		udelay(3000);
 		if (slot < 16) {
-			atomic_set_release(&t6020_edge_ready[slot], 1);
+			atomic_set_release(&t6020_edge_ready[slot].v, 1);
 			dsb(sy);
 			sev();
 		}
 	} else {
 		if (slot < 16) {
-			atomic_set_release(&t6020_edge_ready[slot], 1);
+			atomic_set_release(&t6020_edge_ready[slot].v, 1);
 			dsb(sy);
 			sev();
 		}
@@ -1290,7 +1251,7 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 
 	/* Prepare per-cluster last-core barrier masks for post-commit deep WFI */
 	for (i = 0; i < 16; i++)
-		atomic_set(&t6020_edge_ready[i], 0);
+		atomic_set(&t6020_edge_ready[i].v, 0);
 	atomic_set(&t6020_boot_at_wfi, 0);
 	for_each_present_cpu(cpu) {
 		u64 mp = cpu_logical_map(cpu) & MPIDR_HWID_BITMASK;
@@ -1348,21 +1309,23 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 			disp0_halted = 1;
 	}
 
-	/* 2. Lower held display (dispext0/1, disp0) and USB (atc0..2_usb) domains */
-	for (i = 0; i < ARRAY_SIZE(t6020_held_ps); i++) {
-		void __iomem *base = t6020_ps_bank_base(c, t, t6020_held_ps[i].bank);
-		u32 cur = readl(base + t6020_held_ps[i].off);
+	/* 2. Lower held display (dispext0/1, disp0) and USB (atc0..2_usb) domains (optional; OFF in Aura 130 0xc16dcb3f) */
+	if (!READ_ONCE(t6020_skip_held_ps)) {
+		for (i = 0; i < ARRAY_SIZE(t6020_held_ps); i++) {
+			void __iomem *base = t6020_ps_bank_base(c, t, t6020_held_ps[i].bank);
+			u32 cur = readl(base + t6020_held_ps[i].off);
 
-		if ((cur & 0xff) == 0)
-			continue;
-		if (READ_ONCE(t6020_keep_atc0_usb) && t6020_held_ps[i].bank == T6020_BANK_PS_MINI &&
-		    t6020_held_ps[i].off == T6020_PSM_ATC0_USB)
-			continue;
-		writel(cur & ~T6020_PS_CLEAR, base + t6020_held_ps[i].off);
-		if (readl_poll_timeout_atomic(base + t6020_held_ps[i].off, v,
-					      !FIELD_GET(PS_ACTUAL, v), 1, 10000) &&
-		    held_stuck < 15)
-			held_stuck++;
+			if ((cur & 0xff) == 0)
+				continue;
+			if (READ_ONCE(t6020_keep_atc0_usb) && t6020_held_ps[i].bank == T6020_BANK_PS_MINI &&
+			    t6020_held_ps[i].off == T6020_PSM_ATC0_USB)
+				continue;
+			writel(cur & ~T6020_PS_CLEAR, base + t6020_held_ps[i].off);
+			if (readl_poll_timeout_atomic(base + t6020_held_ps[i].off, v,
+						      !FIELD_GET(PS_ACTUAL, v), 1, 10000) &&
+			    held_stuck < 15)
+				held_stuck++;
+		}
 	}
 
 	/* 3. AFR & SIO domains (AppleT6020PMGR::quiesceHW) */
@@ -1552,7 +1515,8 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		if (READ_ONCE(t6020_diff_start) >= 0) {
 			unsigned int start = READ_ONCE(t6020_diff_start), m = 0, slot = 0;
 			bool vals = READ_ONCE(t6020_diff_vals);
-			u8 list[12], head[4] = { 0, 0, 0, 0x0e };
+			/* Marker 0x05 (bit 3 MUST be 0: 0x600f bit 3 is Maverick PMU shutdown-flag!) */
+			u8 list[12], head[4] = { 0, 0, 0, 0x05 };
 
 			memset(list, 0xff, sizeof(list));
 			for (k = start; k < ARRAY_SIZE(t6020_macos_ps); k++) {
@@ -1583,12 +1547,14 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 			u32 ioa = readl(t->ps_east + T6020_PSE_AFNC2_IOA);
 			u32 ls = readl(t->ps_east + T6020_PSE_AFNC2_LS);
 			u32 lw1 = readl(t->ps_east + T6020_PSE_AFNC2_LW1);
+			u8 flags = (READ_ONCE(t6020_fabric_extra) ? BIT(0) : 0) |
+				   (READ_ONCE(t6020_skip_held_ps) ? BIT(1) : 0) |
+				   (READ_ONCE(t6020_no_spmi_notify) ? BIT(2) : 0);
 			u8 raw[8] = { ioa, ioa >> 24, ls, ls >> 24, lw1, lw1 >> 24,
-				      READ_ONCE(t6020_fabric_extra) |
-				      (min(READ_ONCE(t6020_fabric_wait_ms), 127U) << 1), 0x0d };
+				      flags, 0x0d };
 
 			t6020_pmu_spmi_write(t, 0x6018, idx, 4);
-			/* 0x601c: AFNC2 IOA, LS, LW1 power words (bits 7:0, 31:24), knob, 0x0d */
+			/* 0x601c: AFNC2 IOA, LS, LW1 power words (bits 7:0, 31:24), flags, 0x0d */
 			t6020_pmu_spmi_write(t, 0x601c, raw, 4);
 			t6020_pmu_spmi_write(t, 0x6020, raw + 4, 4);
 		}
@@ -1603,15 +1569,32 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 	}
 
 	/*
-	 * Flush kernel .data/.bss and per-CPU areas to PoC BEFORE t6020_mem_writes()
+	 * Save Apple PAC controls and flush kernel .data/.bss, per-CPU areas,
+	 * current task/stack, and sleep structs to PoC BEFORE t6020_mem_writes()
 	 * drains MCC/SLC/DCS so no bulk cache-clean traffic crosses MCC afterwards.
 	 */
+	t6020_pac_saved[0] = read_sysreg_s(SYS_APL_APCTL_EL1_T6020);
+	if (is_kernel_in_hyp_mode()) {
+		t6020_pac_saved[1] = read_sysreg_s(SYS_APL_APCTL_EL2_T6020);
+		t6020_pac_saved[2] = 2;
+	} else {
+		t6020_pac_saved[1] = 0;
+		t6020_pac_saved[2] = 1;
+	}
 	{
 		bool pcore = t6020_is_pcore();
 		u64 hid4_orig = t6020_read_hid4(pcore);
 
 		t6020_write_hid4(pcore, hid4_orig & ~T6020_HID4_DC_MASK);
 		t8132_clean_ram();
+		dcache_clean_poc((unsigned long)t6020_pac_saved,
+				 (unsigned long)t6020_pac_saved + sizeof(t6020_pac_saved));
+		dcache_clean_poc((unsigned long)current, (unsigned long)current + sizeof(*current));
+		dcache_clean_poc((unsigned long)task_stack_page(current),
+				 (unsigned long)task_stack_page(current) + THREAD_SIZE);
+		dcache_clean_poc((unsigned long)c, (unsigned long)(c + 1));
+		dcache_clean_poc((unsigned long)t6020_sleep, (unsigned long)(t6020_sleep + 1));
+		dsb(sy);
 		t6020_write_hid4(pcore, hid4_orig);
 	}
 
@@ -1677,34 +1660,19 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 }
 
 /*
- * Save Apple PAC controls and clean every structure needed by aura's MMU-off
- * RVBAR wake and cpu_resume to the Point of Coherency with HID4/EHID4
- * DISABLE_DC_MVA cleared. Strictly zero SPMI traffic here (post-mem_writes).
+ * Clean only the single s2r-mailbox cache line just updated by apple_sleep_commit()
+ * (resume_pa) with HID4/EHID4 DISABLE_DC_MVA cleared. All bulk cleans already ran
+ * before t6020_mem_writes().
  */
 static void t6020_sleep_pre_commit(struct apple_sleep *c)
 {
 	bool pcore = t6020_is_pcore();
 	u64 hid4_orig = t6020_read_hid4(pcore);
 
-	t6020_pac_saved[0] = read_sysreg_s(SYS_APL_APCTL_EL1_T6020);
-	if (is_kernel_in_hyp_mode()) {
-		t6020_pac_saved[1] = read_sysreg_s(SYS_APL_APCTL_EL2_T6020);
-		t6020_pac_saved[2] = 2;
-	} else {
-		t6020_pac_saved[1] = 0;
-		t6020_pac_saved[2] = 1;
-	}
-
+	if (!c->mbox)
+		return;
 	t6020_write_hid4(pcore, hid4_orig & ~T6020_HID4_DC_MASK);
-	if (c->mbox)
-		dcache_clean_poc((unsigned long)c->mbox, (unsigned long)(c->mbox + 1));
-	dcache_clean_poc((unsigned long)t6020_pac_saved,
-			 (unsigned long)t6020_pac_saved + sizeof(t6020_pac_saved));
-	dcache_clean_poc((unsigned long)current, (unsigned long)current + sizeof(*current));
-	dcache_clean_poc((unsigned long)task_stack_page(current),
-			 (unsigned long)task_stack_page(current) + THREAD_SIZE);
-	dcache_clean_poc((unsigned long)c, (unsigned long)(c + 1));
-	dcache_clean_poc((unsigned long)t6020_sleep, (unsigned long)(t6020_sleep + 1));
+	dcache_clean_poc((unsigned long)c->mbox, (unsigned long)(c->mbox + 1));
 	dsb(sy);
 	t6020_write_hid4(pcore, hid4_orig);
 }
@@ -1729,7 +1697,7 @@ static void t6020_sleep_post_release(struct apple_sleep *c)
 		return;
 	mdelay(min(ms, 2000U));
 	for (i = 0; i < 16; i++)
-		if (atomic_read_acquire(&t6020_edge_ready[i]))
+		if (atomic_read_acquire(&t6020_edge_ready[i].v))
 			ready |= BIT(i);
 
 	/* 0x600c: secondaries at their WFI edge, against those expected (cluster*4+core) */

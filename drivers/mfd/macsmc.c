@@ -866,6 +866,8 @@ static void apple_smc_write_mbse(struct apple_smc *smc, smc_key value)
  */
 static bool t6020_wktp = true;
 module_param(t6020_wktp, bool, 0644);
+static unsigned int t6020_smc_settle_ms = 500;
+module_param(t6020_smc_settle_ms, uint, 0644);
 static bool t6020_wktp_set;
 
 static void apple_smc_sleep_warn(struct apple_smc *smc)
@@ -914,8 +916,13 @@ static int apple_smc_sleep_commit(struct apple_smc *smc)
 	mdelay(SMC_SLEEP_ARM_MS);
 
 	ret = apple_smc_notice_idle(smc);
-	if (!ret)
-		mdelay(SMC_SLEEP_IDLE_MS);
+	if (!ret) {
+		unsigned int ms = of_machine_is_compatible("apple,t6020") ?
+			min(READ_ONCE(t6020_smc_settle_ms), 2000U) : SMC_SLEEP_IDLE_MS;
+
+		if (ms)
+			mdelay(ms);
+	}
 
 	return ret;
 }
@@ -1590,10 +1597,16 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 	smc->ap_notified = true;
 	ret = apple_rtkit_m5_saved_ap_power(smc->rtk, false, sent, ack);
 	if (!ret) {
+		unsigned int ms = SMC_SLEEP_IDLE_MS;
+
 		/* Gen 1: drain notifications the SMC posted with its AP idle answer. */
-		if (apple_sleep_smc_gen1_keys())
+		if (apple_sleep_smc_gen1_keys()) {
 			apple_smc_saved_drain(smc);
-		mdelay(SMC_SLEEP_IDLE_MS);
+			if (of_machine_is_compatible("apple,t6020"))
+				ms = min(READ_ONCE(t6020_smc_settle_ms), 2000U);
+		}
+		if (ms)
+			mdelay(ms);
 	}
 out:
 	smc->saved_notice_error = ret;

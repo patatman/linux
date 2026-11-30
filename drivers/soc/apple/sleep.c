@@ -5519,6 +5519,7 @@ static int apple_sleep_commit(unsigned long unused)
 	dsb(sy);
 
 	writel(1, s->commit);
+	dsb(sy);
 
 	/* As on macOS: a raised line would end the last WFI, and the engine waits for it. */
 	s->soc->ops->aic_mask_all();
