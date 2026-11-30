@@ -863,7 +863,7 @@ static void apple_smc_sleep_warn(struct apple_smc *smc)
 		int ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 2);
 
 		t6020_wktp_set = !ret;
-		/* PMU scratch 0x600c: a2 = the SMC took WKTP = 2, ae = it refused */
+		/* PMU scratch 0x600d: a2 = the SMC took WKTP = 2, ae = it refused */
 		apple_sleep_note_sub(ret ? 0xae : 0xa2);
 		dev_info(smc->dev, "T6020 sleep: WKTP = 2: %d\n", ret);
 	}

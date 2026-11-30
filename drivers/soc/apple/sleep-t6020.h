@@ -317,7 +317,7 @@ static unsigned int t6020_observe_ms;
 module_param(t6020_observe_ms, uint, 0644);
 static unsigned int t6020_commit_wd1_secs;
 module_param(t6020_commit_wd1_secs, uint, 0644);
-static bool t6020_boot_irq0;
+static bool t6020_boot_irq0 = true;
 module_param(t6020_boot_irq0, bool, 0644);
 /* AFNC2_IOA and AFNC2_LS to auto power-gating too (macOS: 0x30f, actual 0 at its commit) */
 static bool t6020_fabric_extra;
@@ -511,9 +511,12 @@ static void t6020_sleep_note(struct apple_sleep *c, u8 off, u8 val)
 {
 	if (off < 4)
 		t6020_pmu_spmi_write(t6020_sleep, T6020_PMU_CRUMB_REG + off, &val, 1);
-	else if (off == 4)	/* apple_sleep_note_sub(): a peer driver's own step */
-		t6020_pmu_spmi_write(t6020_sleep, 0x600c, &val, 1);
-	else if (off >= 0x10 && off < 0x18)
+	else if (off == 4) {	/* apple_sleep_note_sub(): a peer driver's own step */
+		/* Preserve SMC WKTP result (0xa2/0xae) in 0x600d so coproc_stop's 0 cannot wipe it. */
+		u16 reg = (val == 0xa2 || val == 0xae) ? 0x600d : 0x600c;
+
+		t6020_pmu_spmi_write(t6020_sleep, reg, &val, 1);
+	} else if (off >= 0x10 && off < 0x18)
 		t6020_pmu_spmi_write(t6020_sleep, 0x6000U + off, &val, 1);
 }
 
@@ -1245,64 +1248,13 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 
 	t6020_crumb(t, 0x72);
 
-	/* 10. Filtered MCC/SLC drain, PMP DVFS idle, AOP GPIO IRQ clear, error-handler zeros */
-	for (i = 0; i < ARRAY_SIZE(t6020_mem_writes); i++) {
-		void __iomem *reg = t->mem_pages[t6020_mem_writes[i].page] +
-				    t6020_mem_writes[i].off;
-
-		if (t6020_mem_writes[i].size == 8)
-			writeq(t6020_mem_writes[i].val, reg);
-		else
-			writel((u32)t6020_mem_writes[i].val, reg);
-	}
-	dsb(sy);
-
 	/*
-	 * 11. Disarm both WD0 and WD1 before commit (macOS / PSCI_S2R_WD1OFF):
-	 *     the S2R timer write automatically loads hardware WD2 (60 s) as
-	 *     the commit safety net, and aura's wdt_s2r_guard_enter() borrows
-	 *     WD1 again on RVBAR wake until t6020_sleep_wake() arms it.
+	 * Emit all pre-commit PMU scratch diagnostics and quiet nub-spmi0/1 BEFORE
+	 * t6020_mem_writes() so zero SPMI traffic occurs after the MCC/SLC drain
+	 * (Aura 130 / Aurora-DeepIdle C34 commit parity).
 	 */
-	writel(0, c->wdt + WDT_WD0_CTL);
-	writel(0, c->wdt + WDT_WD0_COUNT);
-	if (READ_ONCE(t6020_commit_wd1_secs)) {
-		apple_sleep_set_wd2(c, min(READ_ONCE(t6020_commit_wd1_secs), 170U));
-	} else {
-		writel(0, c->wdt + WDT_WD1_CTL);
-		writel(0, c->wdt + WDT_WD1_COUNT);
-	}
-
 	t6020_pmu_spmi_write(t, 0x6008, t->commit_diag, 4);
 	t6020_pmu_spmi_write(t, 0x6014, t->commit_diag2, 4);
-	t6020_crumb(t, 0x73);
-}
-
-/*
- * Save Apple PAC controls, emit final pre-commit breadcrumb 0x74, quiet
- * nub-spmi0/1 (W1C-acking SPMI_IRQ_NOTIFY after the last PMU scratch write),
- * and clean every structure needed by aura's MMU-off RVBAR wake and cpu_resume
- * to the Point of Coherency with HID4/EHID4 DISABLE_DC_MVA cleared.
- */
-static void t6020_sleep_pre_commit(struct apple_sleep *c)
-{
-	struct t6020_sleep *t = t6020_sleep;
-	bool pcore = t6020_is_pcore();
-	u64 hid4_orig = t6020_read_hid4(pcore);
-
-	t6020_pac_saved[0] = read_sysreg_s(SYS_APL_APCTL_EL1_T6020);
-	if (is_kernel_in_hyp_mode()) {
-		t6020_pac_saved[1] = read_sysreg_s(SYS_APL_APCTL_EL2_T6020);
-		t6020_pac_saved[2] = 2;
-	} else {
-		t6020_pac_saved[1] = 0;
-		t6020_pac_saved[2] = 1;
-	}
-
-	/*
-	 * Which PMGR words that macOS has off at its commit are still on now (actual
-	 * state != 0)? 0x6024 = count, first two indices (sleep-t6020-macos-off.h),
-	 * 0x6027 = 0x0c; 0x6018..0x601f the next eight indices (observer off only).
-	 */
 	{
 		u8 idx[10], hdr[4] = { 0, 0xff, 0xff, 0x0c };
 		unsigned int n = 0, k;
@@ -1367,8 +1319,6 @@ static void t6020_sleep_pre_commit(struct apple_sleep *c)
 			t6020_pmu_spmi_write(t, 0x6020, raw + 4, 4);
 		}
 	}
-
-	/* Final pre-commit breadcrumb, then quiet nub-spmi0/1 before writel(1, commit) */
 	t6020_crumb(t, 0x74);
 	writel(U32_MAX, t->spmi + SPMI_NOTIFY_ACK);
 	(void)readl(t->spmi + SPMI_NOTIFY_ACK);
@@ -1383,6 +1333,53 @@ static void t6020_sleep_pre_commit(struct apple_sleep *c)
 			writel(T6020_SPMI_NOTIFY_SLEEP, t->spmi1 + SPMI_NOTIFY_ENABLE);
 		writel(U32_MAX, t->spmi1 + SPMI_NOTIFY_ACK);
 		(void)readl(t->spmi1 + SPMI_NOTIFY_ACK);
+	}
+
+	/* 10. Filtered MCC/SLC drain, PMP DVFS idle, AOP GPIO IRQ clear, error-handler zeros */
+	for (i = 0; i < ARRAY_SIZE(t6020_mem_writes); i++) {
+		void __iomem *reg = t->mem_pages[t6020_mem_writes[i].page] +
+				    t6020_mem_writes[i].off;
+
+		if (t6020_mem_writes[i].size == 8)
+			writeq(t6020_mem_writes[i].val, reg);
+		else
+			writel((u32)t6020_mem_writes[i].val, reg);
+	}
+	dsb(sy);
+
+	/*
+	 * 11. Disarm both WD0 and WD1 before commit (macOS / PSCI_S2R_WD1OFF):
+	 *     the S2R timer write automatically loads hardware WD2 (60 s) as
+	 *     the commit safety net, and aura's wdt_s2r_guard_enter() borrows
+	 *     WD1 again on RVBAR wake until t6020_sleep_wake() arms it.
+	 */
+	writel(0, c->wdt + WDT_WD0_CTL);
+	writel(0, c->wdt + WDT_WD0_COUNT);
+	if (READ_ONCE(t6020_commit_wd1_secs)) {
+		apple_sleep_set_wd2(c, min(READ_ONCE(t6020_commit_wd1_secs), 170U));
+	} else {
+		writel(0, c->wdt + WDT_WD1_CTL);
+		writel(0, c->wdt + WDT_WD1_COUNT);
+	}
+}
+
+/*
+ * Save Apple PAC controls and clean every structure needed by aura's MMU-off
+ * RVBAR wake and cpu_resume to the Point of Coherency with HID4/EHID4
+ * DISABLE_DC_MVA cleared. Strictly zero SPMI traffic here (post-mem_writes).
+ */
+static void t6020_sleep_pre_commit(struct apple_sleep *c)
+{
+	bool pcore = t6020_is_pcore();
+	u64 hid4_orig = t6020_read_hid4(pcore);
+
+	t6020_pac_saved[0] = read_sysreg_s(SYS_APL_APCTL_EL1_T6020);
+	if (is_kernel_in_hyp_mode()) {
+		t6020_pac_saved[1] = read_sysreg_s(SYS_APL_APCTL_EL2_T6020);
+		t6020_pac_saved[2] = 2;
+	} else {
+		t6020_pac_saved[1] = 0;
+		t6020_pac_saved[2] = 1;
 	}
 
 	t6020_write_hid4(pcore, hid4_orig & ~T6020_HID4_DC_MASK);
