@@ -957,6 +957,9 @@ void dpm_resume_noirq(pm_message_t state)
 	device_wakeup_disarm_wake_irqs();
 }
 
+static void apple_dpm_tag(struct device *dev, char out[9]);
+static bool apple_dpm_is_pmgr_ps(struct device *dev);
+
 static void async_resume_early(void *data, async_cookie_t cookie);
 
 /**
@@ -1190,6 +1193,12 @@ static void device_resume(struct device *dev, pm_message_t state, bool async)
 	}
 
  End:
+	if (pm_suspend_via_firmware() && callback && !apple_dpm_is_pmgr_ps(dev)) {
+		char tag[9];
+
+		apple_dpm_tag(dev, tag);
+		apple_sleep_note_step(0x91, 0xff, tag);
+	}
 	error = dpm_run_callback(callback, dev, state, info);
 
 	device_unlock(dev);
@@ -1308,6 +1317,12 @@ static void device_complete(struct device *dev, pm_message_t state)
 	}
 
 	if (callback) {
+		if (pm_suspend_via_firmware() && !apple_dpm_is_pmgr_ps(dev)) {
+			char tag[9];
+
+			apple_dpm_tag(dev, tag);
+			apple_sleep_note_step(0x92, 0xff, tag);
+		}
 		pm_dev_dbg(dev, state, info);
 		callback(dev);
 	}

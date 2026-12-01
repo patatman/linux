@@ -6890,6 +6890,7 @@ static void apple_sleep_late_scope_finish(void)
 	sleep_v27_scope_end();
 	/* After device early resume, which consumed the ANS receipt. */
 	sleep_ans_late_release(false);
+	sleep_note(apple_sleep, 0x90);
 }
 
 static int apple_sleep_prepare(void)

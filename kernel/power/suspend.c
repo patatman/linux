@@ -553,12 +553,18 @@ int suspend_devices_and_enter(suspend_state_t state)
 	suspend_test_start();
 	dpm_resume_end(PMSG_RESUME);
 	suspend_test_finish("resume devices");
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x93, 0xff, "console");
 	trace_suspend_resume(TPS("console_resume_all"), state, true);
 	console_resume_all();
 	trace_suspend_resume(TPS("console_resume_all"), state, false);
 
  Close:
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x94, 0xff, "platend");
 	platform_resume_end(state);
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x95, 0xff, "done");
 	pm_suspend_target_state = PM_SUSPEND_ON;
 	return error;
 
