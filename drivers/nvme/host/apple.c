@@ -1948,24 +1948,36 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 			apple_sleep_note_sub(0x03);
 
 		if (anv->s2r_idle_kept) {
+			/*
+			 * Deassert ps_ans2 reset before re-enabling the ANS mailbox:
+			 * touching mailbox MMIO while ps_ans2 is held in reset raises
+			 * an asynchronous SError on T6020. CPU_CONTROL is still 0.
+			 */
+			usleep_range(10, 20);
+			ret = reset_control_deassert(anv->reset);
+			if (ret)
+				goto out;
+			usleep_range(50, 100);
+			apple_sleep_note_sub(0x04);
 			anv->s2r_idle_kept = false;
 			ret = apple_rtkit_reinit_keep(anv->rtk);
+			if (ret)
+				goto out;
 		} else {
 			ret = apple_rtkit_reinit(anv->rtk);
+			if (ret)
+				goto out;
+			ret = reset_control_deassert(anv->reset);
+			if (ret)
+				goto out;
 		}
-		if (ret)
-			goto out;
-		if (anv->s2r_cold)
-			apple_sleep_note_sub(0x04);
-
-		ret = reset_control_deassert(anv->reset);
-		if (ret)
-			goto out;
 
 		if (anv->s2r_cold) {
 			u32 sp;
 
 			apple_sleep_note_sub(0x05);
+			if (anv->sart)
+				apple_sart_replay(anv->sart);
 			sp = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
 
 			if (anv->sart_power_boot && sp != anv->sart_power_boot)

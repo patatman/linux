@@ -2601,7 +2601,7 @@ int apple_rtkit_reinit_keep(struct apple_rtkit *rtk)
 		apple_rtkit_detach_rx(rtk);
 		flush_workqueue(rtk->wq);
 	} else {
-		apple_mbox_set_recv_enabled(rtk->mbox, true);
+		apple_mbox_restore(rtk->mbox);
 	}
 	return ret;
 }
