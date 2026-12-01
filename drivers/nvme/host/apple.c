@@ -1911,7 +1911,9 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 	 * SART power-register restore, RUN and boot.
 	 */
 	if (anv->s2r_force_cold && !anv->hw->needs_ioq_registers) {
+		apple_sleep_note_sub(0x01);
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+		apple_sleep_note_sub(0x02);
 		anv->s2r_force_cold = false;
 		anv->s2r_cold = true;
 	}
@@ -1942,6 +1944,8 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		ret = reset_control_assert(anv->reset);
 		if (ret)
 			goto out;
+		if (anv->s2r_cold)
+			apple_sleep_note_sub(0x03);
 
 		if (anv->s2r_idle_kept) {
 			anv->s2r_idle_kept = false;
@@ -1951,26 +1955,35 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		}
 		if (ret)
 			goto out;
+		if (anv->s2r_cold)
+			apple_sleep_note_sub(0x04);
 
 		ret = reset_control_deassert(anv->reset);
 		if (ret)
 			goto out;
 
 		if (anv->s2r_cold) {
-			u32 sp = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
+			u32 sp;
+
+			apple_sleep_note_sub(0x05);
+			sp = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
 
 			if (anv->sart_power_boot && sp != anv->sart_power_boot)
 				writel(anv->sart_power_boot,
 				       anv->mmio_nvme + APPLE_ANS_SART_POWER);
 			/* Cold ANS boot from flash after a power cut can exceed 1 s. */
 			apple_rtkit_set_handshake_timeout(anv->rtk, 25000);
+			apple_sleep_note_sub(0x06);
 		}
 
 		writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
 		       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+		if (anv->s2r_cold)
+			apple_sleep_note_sub(0x07);
 
 		ret = apple_rtkit_boot(anv->rtk);
 		if (anv->s2r_cold) {
+			apple_sleep_note_sub(0x08);
 			apple_rtkit_set_handshake_timeout(anv->rtk, 0);
 			anv->s2r_cold = false;
 		}

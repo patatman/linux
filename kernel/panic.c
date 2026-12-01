@@ -24,6 +24,8 @@
 #include <linux/delay.h>
 #include <linux/kexec.h>
 #include <linux/panic_notifier.h>
+#include <linux/soc/apple/sleep.h>
+#include <linux/suspend.h>
 #include <linux/sched.h>
 #include <linux/string_helpers.h>
 #include <linux/sysrq.h>
@@ -638,6 +640,17 @@ void vpanic(const char *fmt, va_list args)
 		buf[len - 1] = '\0';
 
 	pr_emerg("Kernel panic - not syncing: %s\n", buf);
+	if (pm_suspend_via_firmware()) {
+		char ptag[9] = { 0 };
+		u8 paux[12] = { 0 };
+		size_t blen = strlen(buf);
+
+		memcpy(ptag, buf, min_t(size_t, blen, 8));
+		if (blen > 8)
+			memcpy(paux, buf + 8, min_t(size_t, blen - 8, 12));
+		apple_sleep_note_aux(0x1c, paux, sizeof(paux));
+		apple_sleep_note_step(0xee, (u8)raw_smp_processor_id(), ptag);
+	}
 	/*
 	 * Avoid nested stack-dumping if a panic occurs during oops processing
 	 */

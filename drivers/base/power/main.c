@@ -1168,10 +1168,21 @@ static void device_resume(struct device *dev, pm_message_t state, bool async)
 		goto Complete;
 	}
 
+	if (pm_suspend_via_firmware() && !apple_dpm_is_pmgr_ps(dev)) {
+		char tag[9];
+		u8 aux[12];
+
+		apple_dpm_tag(dev, tag);
+		apple_dpm_drv_aux(dev, "wait", aux);
+		apple_sleep_note_aux(0x1c, aux, sizeof(aux));
+		apple_sleep_note_step(0x9b, (u8)atomic_read(&apple_resume_seq), tag);
+	}
 	if (!dpm_wait_for_superior(dev, async))
 		goto Complete;
 
 	dpm_watchdog_set(&wd, dev);
+	if (pm_suspend_via_firmware() && !apple_dpm_is_pmgr_ps(dev))
+		apple_sleep_note_step(0x9c, (u8)atomic_read(&apple_resume_seq), NULL);
 	device_lock(dev);
 
 	/*
