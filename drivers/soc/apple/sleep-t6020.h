@@ -370,8 +370,8 @@ module_param(t6020_no_spmi_notify, bool, 0644);
 /* Skip t6020_held_ps pre-lowering (default false so disp0/dispext* power off cleanly) */
 static bool t6020_skip_held_ps;
 module_param(t6020_skip_held_ps, bool, 0644);
-/* C42 / DJ T6030 two-way PMGR parity: raise macOS-ON domains Linux left off/low */
-static bool t6020_raise_on = true;
+/* C42 / DJ T6030 two-way PMGR parity (ruled out alone in C42; keep off by default) */
+static bool t6020_raise_on;
 module_param(t6020_raise_on, bool, 0644);
 /* ATC0_USB stays on, as macOS has it at its commit (0xff) */
 static bool t6020_keep_atc0_usb;

@@ -215,6 +215,9 @@ static int apple_pmp_commit_prepare(struct device *dev)
 	return 0;
 }
 
+static bool defer_commit;
+module_param(defer_commit, bool, 0644);
+
 static int apple_pmp_suspend_late(struct device *dev)
 {
 	bool at_commit;
@@ -227,12 +230,16 @@ static int apple_pmp_suspend_late(struct device *dev)
 	if (pmp_device != dev || pmp_asleep)
 		return 0;
 	/*
-	 * Defer stopping the PMP only when a sleep commit stage will actually run;
-	 * on a PSCI firmware sleep with apple-sleep unbound, stop it in suspend_late.
+	 * C49: defer stopping the PMP to apple_rtkit_sleep_idle_polled() only when
+	 * defer_commit=1 AND a sleep commit stage runs. With defer_commit=0 (default
+	 * for T6020 bring-up after C47 showed polled idle returning -ETIMEDOUT),
+	 * stop the PMP in suspend_late with IRQs enabled (matching working B28).
 	 */
-	at_commit = apple_sleep_commit_stops_coprocs() && apple_pmp_commit_available(dev);
+	at_commit = READ_ONCE(defer_commit) &&
+		    apple_sleep_commit_stops_coprocs() &&
+		    apple_pmp_commit_available(dev);
 	/* Idled any earlier, a refusal after it would leave it stopped. */
-	if (!at_commit && apple_sleep_commit_stops_coprocs()) {
+	if (READ_ONCE(defer_commit) && !at_commit && apple_sleep_commit_stops_coprocs()) {
 		dev_err(dev, "no stop at the sleep's commit: refusing the sleep\n");
 		return -EBUSY;
 	}
