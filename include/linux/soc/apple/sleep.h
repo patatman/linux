@@ -122,6 +122,7 @@ bool apple_sleep_commit_stops_coprocs(void);
  */
 void apple_sleep_note_sub(u8 step);
 void apple_sleep_note_step(u8 step, u8 detail, const char *tag);
+void apple_sleep_note_aux(u8 off, const u8 *buf, unsigned int len);
 
 /*
  * The USB host sleeps in place for this sleep, as macOS's does: its always-on domain stays
@@ -329,6 +330,7 @@ static inline bool apple_sleep_coproc_stopped(struct device *dev)
 
 static inline void apple_sleep_note_sub(u8 step) {}
 static inline void apple_sleep_note_step(u8 step, u8 detail, const char *tag) {}
+static inline void apple_sleep_note_aux(u8 off, const u8 *buf, unsigned int len) {}
 
 static inline bool apple_sleep_commit_stops_coprocs(void)
 {

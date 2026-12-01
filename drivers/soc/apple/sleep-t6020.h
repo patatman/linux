@@ -552,7 +552,7 @@ static void t6020_sleep_note(struct apple_sleep *c, u8 off, u8 val)
 	else if (off == 4) {	/* apple_sleep_note_sub(): a peer driver's own step */
 		/* Avoid iBoot-wiped 0x600d; write to safe persistent 0x600c. */
 		t6020_pmu_spmi_write(t6020_sleep, 0x600c, &val, 1);
-	} else if (off >= 0x10 && off < 0x18)
+	} else if ((off >= 0x10 && off < 0x18) || (off >= 0x1c && off < 0x28))
 		t6020_pmu_spmi_write(t6020_sleep, 0x6000U + off, &val, 1);
 }
 

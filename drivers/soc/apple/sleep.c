@@ -4937,6 +4937,18 @@ void apple_sleep_note_step(u8 step, u8 detail, const char *tag)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_note_step);
 
+void apple_sleep_note_aux(u8 off, const u8 *buf, unsigned int len)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+	unsigned int i;
+
+	if (!s || !s->soc->ops->note || !READ_ONCE(sleep_pmu_notes) || !buf)
+		return;
+	for (i = 0; i < len; i++)
+		sleep_note_at(s, off + i, buf[i]);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_note_aux);
+
 /*
  * The DRAM-kept wake writes each of these words and gives its switch 171 us to report closed.
  * A domain that went off with BUSY latched holds that poll until WD2 resets the SoC. The PMGR

@@ -959,6 +959,29 @@ void dpm_resume_noirq(pm_message_t state)
 
 static void apple_dpm_tag(struct device *dev, char out[9]);
 static bool apple_dpm_is_pmgr_ps(struct device *dev);
+static atomic_t apple_resume_seq;
+
+static void apple_dpm_drv_aux(struct device *dev, const char *info, u8 aux[12])
+{
+	const char *src = NULL;
+	u32 j = (u32)jiffies;
+
+	memset(aux, 0, 12);
+	if (dev->driver && dev->driver->name)
+		src = dev->driver->name;
+	else if (dev->class && dev->class->name)
+		src = dev->class->name;
+	else if (dev->bus && dev->bus->name)
+		src = dev->bus->name;
+	else
+		src = info;
+	if (src)
+		strscpy((char *)aux, src, 9);
+	aux[8] = j & 0xff;
+	aux[9] = (j >> 8) & 0xff;
+	aux[10] = (j >> 16) & 0xff;
+	aux[11] = (j >> 24) & 0xff;
+}
 
 static void async_resume_early(void *data, async_cookie_t cookie);
 
@@ -1193,13 +1216,29 @@ static void device_resume(struct device *dev, pm_message_t state, bool async)
 	}
 
  End:
-	if (pm_suspend_via_firmware() && callback && !apple_dpm_is_pmgr_ps(dev)) {
-		char tag[9];
+	{
+		bool noted = pm_suspend_via_firmware() && callback && !apple_dpm_is_pmgr_ps(dev);
+		u8 seq = 0;
 
-		apple_dpm_tag(dev, tag);
-		apple_sleep_note_step(0x91, 0xff, tag);
+		if (noted) {
+			char tag[9];
+			u8 aux[12];
+
+			seq = (u8)atomic_inc_return(&apple_resume_seq);
+			apple_dpm_tag(dev, tag);
+			apple_dpm_drv_aux(dev, info, aux);
+			apple_sleep_note_aux(0x1c, aux, sizeof(aux));
+			apple_sleep_note_step(0x91, seq, tag);
+		}
+		error = dpm_run_callback(callback, dev, state, info);
+		if (noted) {
+			u32 j = (u32)jiffies;
+			u8 jb[4] = { j & 0xff, (j >> 8) & 0xff, (j >> 16) & 0xff, (j >> 24) & 0xff };
+
+			apple_sleep_note_aux(0x24, jb, sizeof(jb));
+			apple_sleep_note_step(0x96, seq, NULL);
+		}
 	}
-	error = dpm_run_callback(callback, dev, state, info);
 
 	device_unlock(dev);
 	dpm_watchdog_clear(&wd);
@@ -1242,6 +1281,7 @@ void dpm_resume(pm_message_t state)
 
 	pm_transition = state;
 	async_error = 0;
+	atomic_set(&apple_resume_seq, 0);
 
 	mutex_lock(&dpm_list_mtx);
 
@@ -1272,13 +1312,21 @@ void dpm_resume(pm_message_t state)
 		}
 	}
 	mutex_unlock(&dpm_list_mtx);
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x97, 0xff, "async");
 	async_synchronize_full();
 	dpm_show_time(starttime, state, 0, NULL);
 	if (READ_ONCE(async_error))
 		dpm_save_failed_step(SUSPEND_RESUME);
 
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x98, 0xff, "cpufreq");
 	cpufreq_resume();
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x99, 0xff, "devfreq");
 	devfreq_resume();
+	if (pm_suspend_via_firmware())
+		apple_sleep_note_step(0x9a, 0xff, "dpm_done");
 	trace_suspend_resume(TPS("dpm_resume"), state.event, false);
 }
 
@@ -1650,6 +1698,7 @@ static int dpm_noirq_suspend_devices(pm_message_t state)
 
 	pm_transition = state;
 	async_error = 0;
+	atomic_set(&apple_resume_seq, 0);
 
 	mutex_lock(&dpm_list_mtx);
 
@@ -1872,6 +1921,7 @@ int dpm_suspend_late(pm_message_t state)
 
 	pm_transition = state;
 	async_error = 0;
+	atomic_set(&apple_resume_seq, 0);
 
 	wake_up_all_idle_cpus();
 
@@ -2165,6 +2215,7 @@ int dpm_suspend(pm_message_t state)
 
 	pm_transition = state;
 	async_error = 0;
+	atomic_set(&apple_resume_seq, 0);
 
 	mutex_lock(&dpm_list_mtx);
 
