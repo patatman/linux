@@ -152,8 +152,10 @@ struct mca_cluster {
 
 	unsigned int bclk_ratio;
 
-	/* RX bit start of the DAI format, once set_fmt has run */
+	/* RX bit start and SERDES config of the DAI format, once set_fmt has run */
 	bool fmt_set;
+	bool fmt_lost;
+	u32 fmt_serdes_conf;
 	u32 rx_bitstart;
 	/* BCLKs by which data received on this cluster's port arrives late */
 	u32 rx_delay;
@@ -385,14 +387,18 @@ static bool mca_fe_clocks_in_use(struct mca_cluster *cl)
 	return false;
 }
 
+static void mca_fe_restore_fmt(struct mca_cluster *cl);
+
 static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			  struct snd_soc_dai *dai)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	struct mca_data *mca = cl->host;
 
-	if (cl->clk_provider)
+	if (cl->clk_provider) {
+		mca_fe_restore_fmt(cl);
 		return 0;
+	}
 
 	if (!cl->syncgen_in_use) {
 		int port = ffs(mca_fe_get_portmask(substream)) - 1;
@@ -413,6 +419,7 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			   SYNCGEN_STATUS_EN);
 	}
 	cl->syncgen_in_use |= 1 << substream->stream;
+	mca_fe_restore_fmt(cl);
 
 	return 0;
 }
@@ -555,6 +562,30 @@ static int mca_fe_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 	return 0;
 }
 
+static void mca_fe_write_fmt(struct mca_cluster *cl)
+{
+	mca_modify(cl, CLUSTER_TX_OFF + REG_TX_SERDES_CONF,
+		   SERDES_CONF_BCLK_POL, cl->fmt_serdes_conf);
+	mca_modify(cl, CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
+		   SERDES_CONF_BCLK_POL, cl->fmt_serdes_conf);
+	writel_relaxed(cl->rx_bitstart,
+		       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
+	writel_relaxed(cl->rx_bitstart,
+		       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
+}
+
+static void mca_fe_restore_fmt(struct mca_cluster *cl)
+{
+	if (!cl->fmt_lost)
+		return;
+	cl->fmt_lost = false;
+	if (!cl->fmt_set)
+		return;
+	mca_fe_write_fmt(cl);
+	dev_info(cl->host->dev,
+		 "cluster %d: DAI format written again after a firmware suspend\n", cl->no);
+}
+
 static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
@@ -606,16 +637,11 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	if (!fpol_inv)
 		goto err;
 
-	mca_modify(cl, CLUSTER_TX_OFF + REG_TX_SERDES_CONF,
-		   SERDES_CONF_BCLK_POL, serdes_conf);
-	mca_modify(cl, CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
-		   SERDES_CONF_BCLK_POL, serdes_conf);
-	writel_relaxed(bitstart,
-		       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
-	writel_relaxed(bitstart,
-		       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
+	cl->fmt_serdes_conf = serdes_conf;
 	cl->rx_bitstart = bitstart;
 	cl->fmt_set = true;
+	cl->fmt_lost = false;
+	mca_fe_write_fmt(cl);
 
 	return 0;
 
@@ -1605,6 +1631,10 @@ static int __maybe_unused apple_mca_resume_early(struct device *dev)
 
 	if (!pm_resume_via_firmware())
 		return 0;
+
+	/* Rewrite DAI format at the next prepare once each cluster's power domain is up. */
+	for (i = 0; i < mca->nclusters; i++)
+		mca->clusters[i].fmt_lost = true;
 
 	for (i = 0; i < mca->nclusters; i++) {
 		struct mca_cluster *cl = &mca->clusters[i];

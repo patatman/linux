@@ -535,7 +535,9 @@ struct apple_pcie {
 	struct mutex		lock;
 	struct device		*dev;
 	struct work_struct	s2r_work;
+	struct list_head	s2r_node;
 	bool			s2r_conventional;
+	bool			s2r_detached;
 	void __iomem            *base;
 	void __iomem		*fabric_base;
 	void __iomem		*debug_base;
@@ -5786,6 +5788,12 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 }
 
 static void apple_pcie_s2r_work(struct work_struct *work);
+static void apple_pcie_s2r_pm_unregister(void *data);
+static LIST_HEAD(apple_pcie_s2r_list);
+static DEFINE_MUTEX(apple_pcie_s2r_list_lock);
+static bool s2r_resume = true;
+module_param(s2r_resume, bool, 0644);
+MODULE_PARM_DESC(s2r_resume, "Unbind/reinit/rescan conventional PCIe ports across firmware S2R");
 
 static int apple_pcie_probe(struct platform_device *pdev)
 {
@@ -5921,6 +5929,13 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	mutex_init(&pcie->lock);
 	INIT_LIST_HEAD(&pcie->ports);
 	INIT_WORK(&pcie->s2r_work, apple_pcie_s2r_work);
+	INIT_LIST_HEAD(&pcie->s2r_node);
+	if (!pcie->hw->tunneled) {
+		mutex_lock(&apple_pcie_s2r_list_lock);
+		list_add_tail(&pcie->s2r_node, &apple_pcie_s2r_list);
+		mutex_unlock(&apple_pcie_s2r_list_lock);
+		devm_add_action_or_reset(dev, apple_pcie_s2r_pm_unregister, pcie);
+	}
 
 	/* Resolve PM dependencies before publishing the PCI hierarchy. */
 	if (pcie->hw->tunneled) {
@@ -7624,6 +7639,103 @@ static int apple_pcie_prepare(struct device *dev)
 	return apple_radio_prepare(dev);
 }
 
+static struct pci_bus *apple_pcie_find_root_bus(struct device *dev)
+{
+	struct pci_dev *pdev = NULL;
+	struct pci_bus *root = NULL;
+
+	for_each_pci_dev(pdev) {
+		struct pci_host_bridge *hb = pci_find_host_bridge(pdev->bus);
+
+		if (hb && hb->dev.parent == dev) {
+			root = hb->bus;
+			pci_dev_put(pdev);
+			break;
+		}
+	}
+	return root;
+}
+
+static void apple_pcie_s2r_pm_unregister(void *data)
+{
+	struct apple_pcie *pcie = data;
+
+	mutex_lock(&apple_pcie_s2r_list_lock);
+	list_del_init(&pcie->s2r_node);
+	mutex_unlock(&apple_pcie_s2r_list_lock);
+}
+
+static unsigned int apple_pcie_collect_endpoints(struct apple_pcie *pcie,
+						 struct pci_dev **eps,
+						 unsigned int max_eps)
+{
+	struct pci_bus *root;
+	struct pci_dev *rp, *ep;
+	unsigned int n = 0;
+
+	pci_lock_rescan_remove();
+	root = apple_pcie_find_root_bus(pcie->dev);
+	if (root) {
+		list_for_each_entry(rp, &root->devices, bus_list) {
+			if (!rp->subordinate)
+				continue;
+			list_for_each_entry(ep, &rp->subordinate->devices, bus_list) {
+				if (n < max_eps)
+					eps[n++] = pci_dev_get(ep);
+			}
+		}
+	}
+	pci_unlock_rescan_remove();
+	return n;
+}
+
+void apple_pcie_s2r_pre_freeze(suspend_state_t state)
+{
+	struct apple_pcie *pcie;
+	struct pci_dev *eps[16];
+	unsigned int i, n;
+
+	if (state != PM_SUSPEND_MEM || !READ_ONCE(s2r_resume))
+		return;
+
+	mutex_lock(&apple_pcie_s2r_list_lock);
+	list_for_each_entry(pcie, &apple_pcie_s2r_list, s2r_node) {
+		n = apple_pcie_collect_endpoints(pcie, eps, ARRAY_SIZE(eps));
+		for (i = 0; i < n; i++) {
+			device_release_driver(&eps[i]->dev);
+			pci_dev_put(eps[i]);
+		}
+		pcie->s2r_detached = true;
+		dev_info(pcie->dev, "s2r: unbound %u endpoint(s) before freeze\n", n);
+	}
+	mutex_unlock(&apple_pcie_s2r_list_lock);
+}
+
+void apple_pcie_s2r_post_thaw(void)
+{
+	struct apple_pcie *pcie;
+	struct pci_dev *eps[16];
+	unsigned int i, n;
+
+	if (!READ_ONCE(s2r_resume))
+		return;
+
+	mutex_lock(&apple_pcie_s2r_list_lock);
+	list_for_each_entry(pcie, &apple_pcie_s2r_list, s2r_node) {
+		if (!pcie->s2r_detached)
+			continue;
+		pcie->s2r_detached = false;
+		n = apple_pcie_collect_endpoints(pcie, eps, ARRAY_SIZE(eps));
+		for (i = 0; i < n; i++) {
+			if (!eps[i]->dev.driver)
+				WARN_ON(device_attach(&eps[i]->dev) < 0);
+			pci_dev_put(eps[i]);
+		}
+		dev_info(pcie->dev, "s2r: refused sleep, re-attached %u endpoint(s)\n", n);
+	}
+	mutex_unlock(&apple_pcie_s2r_list_lock);
+}
+
 /*
  * After a firmware-driven deep sleep on a conventional host, ports whose power
  * was cut return with their slot unpowered, link down, and MSI/RID2SID setup
@@ -7742,11 +7854,12 @@ static int apple_pcie_resume(struct device *dev)
 	if (!pcie || !pcie->s2r_conventional)
 		return 0;
 	pcie->s2r_conventional = false;
-	if (!pm_resume_via_firmware()) {
+	if (!pm_resume_via_firmware() || !READ_ONCE(s2r_resume)) {
 		list_for_each_entry(port, &pcie->ports, entry)
 			apple_pcie_port_enable_irq(port);
 		return 0;
 	}
+	pcie->s2r_detached = false;
 	queue_work(system_long_wq, &pcie->s2r_work);
 	return 0;
 }

@@ -6687,8 +6687,16 @@ int apple_dart_sleep_prepare(struct device *dev)
 
 	if (!dart)
 		return -ENODEV;
-	if (!dart->sleep_restore.count)
+	if (!dart->sleep_restore.count) {
+		spin_lock_irqsave(&dart->lock, flags);
+		apple_dart_save_state(dart);
+		for (i = 0; i < BITS_TO_U32(dart->num_streams); i++)
+			dart->sleep_enable[i] =
+				apple_dart_readl(dart, dart->hw->enable_streams + 4 * i);
+		dart->sleep_saved = true;
+		spin_unlock_irqrestore(&dart->lock, flags);
 		return 0;
+	}
 
 	apple_dart_sleep_cfg_read(dart, dart->sleep_cfg);
 	spin_lock_irqsave(&dart->lock, flags);

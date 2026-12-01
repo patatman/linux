@@ -12,6 +12,7 @@
 #include <linux/device/driver.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-fence.h>
+#include <linux/io.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iommu.h>
 #include <linux/jiffies.h>
@@ -9818,6 +9819,268 @@ static void dcp_t8132_sleep_stopped(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->t8132_release_late, false);
 }
 
+/*
+ * Post-S2R warm restart of the internal DCP on T602x:
+ * At firmware-driven S2R suspend, send A500 and idle+stop the DCP RTKit
+ * session while keeping its DRAM, rings, and page tables intact so its power
+ * domains can gate. At resume (synchronously, before DRM calls dcp_poweron()),
+ * power-cycle the disp0 block (cpu0/fe/sys) while preserving
+ * dart-dcp0/dart-disp0, warm-restart RTKit with OSLOG echo enabled, raise
+ * CPU_CONTROL_RUN, and boot RTKit.
+ * External DCPs are still shut down cleanly at S2R suspend.
+ */
+static bool s2r_fw_restart = true;
+module_param(s2r_fw_restart, bool, 0644);
+MODULE_PARM_DESC(s2r_fw_restart, "Warm-restart internal DCP after firmware S2R");
+
+static struct apple_dcp *dcp_fw_s2r_target;
+static bool s2r_refused_cycle = true;
+module_param(s2r_refused_cycle, bool, 0644);
+MODULE_PARM_DESC(s2r_refused_cycle,
+		 "After a cancelled sleep restart the internal DCP as after a real one (0: wake it)");
+static bool dcp_fw_s2r_warm_stopped;
+
+static void dcp_fw_s2r_afk_op(struct apple_dcp *dcp, u16 op)
+{
+	struct apple_dcp_afkep *all[] = {
+		dcp->systemep, dcp->ibootep, dcp->dcpavservep,
+		dcp->avep, dcp->dptxep,
+	};
+	struct apple_dcp_afkep *done[ARRAY_SIZE(all)];
+	unsigned int n = 0, i, j;
+
+	for (i = 0; i < ARRAY_SIZE(all); i++) {
+		if (IS_ERR_OR_NULL(all[i]) || !completion_done(&all[i]->started))
+			continue;
+		for (j = 0; j < n && done[j] != all[i]; j++)
+			;
+		if (j == n) {
+			done[n++] = all[i];
+			apple_rtkit_send_message(dcp->rtk, all[i]->endpoint,
+						 FIELD_PREP(GENMASK_ULL(63, 48), op),
+						 NULL, false);
+		}
+	}
+}
+
+static void __iomem *dcp_fw_s2r_ps_map(struct device_node *ps)
+{
+	struct device_node *pmgr = of_get_parent(ps);
+	struct resource res;
+	void __iomem *p = NULL;
+	u32 off;
+
+	if (pmgr && !of_property_read_u32_index(ps, "reg", 0, &off) &&
+	    !of_address_to_resource(pmgr, 0, &res))
+		p = (res.flags & IORESOURCE_MEM_NONPOSTED) ?
+			ioremap_np(res.start + off, 4) :
+			ioremap(res.start + off, 4);
+	of_node_put(pmgr);
+	return p;
+}
+
+static int dcp_fw_s2r_ps_set(void __iomem *p, u32 val, u32 actual)
+{
+	u32 v;
+
+	writel(val, p);
+	return readl_poll_timeout(p, v, ((v >> 4) & 0xf) == actual, 10, 10000);
+}
+
+static struct device *dcp_fw_s2r_dart_dev(struct device_node *np, const char *prop)
+{
+	struct of_phandle_args args;
+	struct platform_device *pdev;
+
+	if (!np || of_parse_phandle_with_args(np, prop, "#iommu-cells", 0, &args))
+		return NULL;
+	pdev = of_find_device_by_node(args.np);
+	of_node_put(args.np);
+	return pdev ? &pdev->dev : NULL;
+}
+
+static void dcp_fw_s2r_disp0_cycle(struct apple_dcp *dcp)
+{
+	struct device_node *np = dcp->dev->of_node, *cpu0, *fe = NULL, *sys = NULL, *child;
+	void __iomem *pc = NULL, *pf = NULL, *ps = NULL;
+	struct device *darts[2];
+	int held[2] = { -ENODEV, -ENODEV }, r[6] = { 0 }, i;
+
+	cpu0 = of_parse_phandle(np, "resets", 0);
+	if (cpu0)
+		fe = of_parse_phandle(cpu0, "power-domains", 0);
+	if (fe)
+		sys = of_parse_phandle(fe, "power-domains", 0);
+	if (cpu0 && fe && sys) {
+		pc = dcp_fw_s2r_ps_map(cpu0);
+		pf = dcp_fw_s2r_ps_map(fe);
+		ps = dcp_fw_s2r_ps_map(sys);
+	}
+	of_node_put(sys);
+	of_node_put(fe);
+	of_node_put(cpu0);
+	darts[0] = dcp_fw_s2r_dart_dev(np, "iommus");
+	child = of_get_child_by_name(np, "piodma");
+	darts[1] = dcp_fw_s2r_dart_dev(child, "iommus");
+	of_node_put(child);
+	if (!pc || !pf || !ps) {
+		dev_warn(dcp->dev, "s2r: disp0 cycle: PS words not mapped, skipped\n");
+		goto out;
+	}
+
+	for (i = 0; i < 2; i++)
+		if (darts[i])
+			held[i] = apple_dart_sleep_prepare(darts[i]);
+
+	writel(0xf0400ff, pc);
+	r[0] = dcp_fw_s2r_ps_set(pc, 0xf0403f0, 0);
+	r[1] = dcp_fw_s2r_ps_set(pf, 0x3f0, 0);
+	r[2] = dcp_fw_s2r_ps_set(ps, 0x3f0, 0);
+	msleep(12);
+	r[3] = dcp_fw_s2r_ps_set(ps, 0xf, 0xf);
+	writel(0x1000000f, ps);
+	r[4] = dcp_fw_s2r_ps_set(pf, 0xf, 0xf);
+	writel(0x1000000f, pf);
+	writel(0xf040000, pc);
+	r[5] = dcp_fw_s2r_ps_set(pc, 0xf04000f, 0xf);
+	writel(0x1f04000f, pc);
+
+	for (i = 0; i < 2; i++)
+		if (darts[i] && !held[i])
+			apple_dart_sleep_restore_lost(darts[i], true);
+	dev_info(dcp->dev, "s2r: disp0 cycle complete: cpu0 %#x fe %#x sys %#x (%d %d %d %d %d %d)\n",
+		 readl(pc), readl(pf), readl(ps), r[0], r[1], r[2], r[3], r[4], r[5]);
+out:
+	for (i = 0; i < 2; i++)
+		if (darts[i])
+			put_device(darts[i]);
+	if (pc)
+		iounmap(pc);
+	if (pf)
+		iounmap(pf);
+	if (ps)
+		iounmap(ps);
+}
+
+static int dcp_fw_s2r_resume_warm(struct apple_dcp *dcp)
+{
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	int ret;
+
+	dcp_fw_s2r_warm_stopped = false;
+	if (!pm_resume_via_firmware() && !READ_ONCE(s2r_refused_cycle)) {
+		ret = apple_rtkit_sleep_return(dcp->rtk, control);
+		if (ret == -EAGAIN)
+			ret = apple_rtkit_wake(dcp->rtk);
+		if (!ret)
+			dcp_fw_s2r_afk_op(dcp, 0xa3);
+		dev_info(dcp->dev, "s2r: internal DCP wake after refused sleep (%d)\n", ret);
+		return 0;
+	}
+	/*
+	 * A cancelled sleep leaves the firmware idled and its CPU stopped with the power kept. It
+	 * doesn't answer a wake from that (IOP power ack -62 on T6021), so it takes the same
+	 * restart as after a real sleep: disp0 power cycle, warm restart, run, boot.
+	 */
+	if (!pm_resume_via_firmware())
+		dev_info(dcp->dev,
+			 "s2r: sleep was cancelled: restarting the internal DCP as after a real sleep\n");
+
+	dcp_fw_s2r_disp0_cycle(dcp);
+	WRITE_ONCE(dcp->crashed, false);
+	apple_rtkit_set_oslog_echo(dcp->rtk, true);
+	ret = apple_rtkit_warm_restart(dcp->rtk);
+	if (ret) {
+		dev_err(dcp->dev, "s2r: internal DCP warm restart failed: %d\n", ret);
+		WRITE_ONCE(dcp->crashed, true);
+		return 0;
+	}
+	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	ret = apple_rtkit_boot(dcp->rtk);
+	if (ret) {
+		dev_err(dcp->dev, "s2r: internal DCP warm boot failed: %d\n", ret);
+		WRITE_ONCE(dcp->crashed, true);
+		return 0;
+	}
+	dev_info(dcp->dev, "s2r: internal DCP warm restart complete (0)\n");
+	return 0;
+}
+
+static void dcp_fw_s2r_a500_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct completion *done = cookie;
+
+	complete(done);
+}
+
+static int dcp_fw_s2r_a500(struct apple_dcp *dcp)
+{
+	static const struct dcp_method_entry m = {
+		.name = "s2r_link_sleep",
+		.tag = { 'A', '5', '0', '0' },
+	};
+	DECLARE_COMPLETION_ONSTACK(done);
+	u32 in = 0;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_13_5)
+		return 0;
+	dcp_push(dcp, false, &m, sizeof(in), 0, &in, dcp_fw_s2r_a500_done, &done);
+	return wait_for_completion_timeout(&done, msecs_to_jiffies(2000)) ? 0 : -ETIMEDOUT;
+}
+
+static bool dcp_fw_s2r_suspend(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!READ_ONCE(s2r_fw_restart) || pm_suspend_target_state != PM_SUSPEND_MEM ||
+	    !pm_suspend_via_firmware() || IS_ERR_OR_NULL(dcp->rtk) ||
+	    READ_ONCE(dcp->crashed))
+		return false;
+	if (!dcp->external && !of_device_is_compatible(dcp->dev->of_node, "apple,dcpext") &&
+	    !IS_ERR_OR_NULL(dcp->coproc_reg)) {
+		void __iomem *ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+		int a500_ret = dcp_fw_s2r_a500(dcp);
+
+		dev_info(dcp->dev, "s2r: internal DCP A500: %d\n", a500_ret);
+		if (a500_ret == -ETIMEDOUT) {
+			dcp->ch_cmd.depth = 0;
+			dcp->ch_oobcmd.depth = 0;
+			dcp->ch_cb.depth = 0;
+			dcp->ch_oobcb.depth = 0;
+			dcp->ch_async.depth = 0;
+			dcp->ch_oobasync.depth = 0;
+		}
+		apple_rtkit_set_oslog_echo(dcp->rtk, true);
+		ret = apple_rtkit_idle(dcp->rtk);
+		if (ret) {
+			dev_warn(dcp->dev, "s2r: internal DCP idle failed (%d), falling back to shutdown\n",
+				 ret);
+			apple_rtkit_shutdown(dcp->rtk);
+			writel(0, ctl);
+			WRITE_ONCE(dcp->crashed, true);
+			WRITE_ONCE(dcp->ext_dead, true);
+			return true;
+		}
+		apple_rtkit_mailbox_off(dcp->rtk);
+		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+		dcp_fw_s2r_target = dcp;
+		dcp_fw_s2r_warm_stopped = true;
+		dev_info(dcp->dev, "s2r: internal DCP idled and stopped for warm S2R\n");
+		return true;
+	}
+	ret = apple_rtkit_shutdown(dcp->rtk);
+	if (ret) {
+		dev_warn(dcp->dev, "s2r: DCP firmware shutdown failed: %d\n", ret);
+		return false;
+	}
+	if (!IS_ERR_OR_NULL(dcp->coproc_reg))
+		writel(0, dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	WRITE_ONCE(dcp->crashed, true);
+	WRITE_ONCE(dcp->ext_dead, true);
+	return true;
+}
+
 static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -9968,6 +10231,8 @@ static int dcp_platform_suspend(struct device *dev)
 	 * domains to stay on. We need this as we do not support full
 	 * shutdown properly yet.
 	 */
+	if (dcp_fw_s2r_suspend(dcp))
+		return 0;
 	device_set_wakeup_path(dev);
 	/* Last: the steps above still talk to the coprocessor. */
 	dcp_hold_for_sleep(dcp);
@@ -9989,6 +10254,9 @@ static int dcp_platform_resume(struct device *dev)
 
 	if (dcp->s2r_stopped)
 		return dcp_s2r_resume(dcp);
+
+	if (dcp == dcp_fw_s2r_target && dcp_fw_s2r_warm_stopped)
+		return dcp_fw_s2r_resume_warm(dcp);
 
 	if (iomfb_is_m4(dcp)) {
 		int ret = iomfb_m4_resume(dcp);

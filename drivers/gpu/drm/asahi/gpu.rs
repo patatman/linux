@@ -277,6 +277,7 @@ pub(crate) struct GpuManager {
     next_mmio_iova: u64,
     #[pin]
     rtkit: Mutex<Option<rtkit::RtKit<GpuManager::ver>>>,
+    sleep_idled: AtomicBool,
     #[pin]
     rx_channels: Mutex<RxChannels::ver>,
     rx_work_state: AtomicU32,
@@ -471,6 +472,12 @@ pub(crate) trait Gpu: Send + Sync {
         bo: gem::ObjectRef,
         range: Range<usize>,
     ) -> Result<crate::timestamp::Buffer>;
+    /// Prepare the GPU firmware for a firmware-driven system sleep (S2R).
+    fn sleep_prepare(&self) -> Result {
+        Err(EBUSY)
+    }
+    /// Restart or wake the GPU firmware after a system sleep.
+    fn sleep_complete(&self, _start_cpu: &dyn Fn()) {}
 }
 
 /// Trait used to abstract the firmware/GPU-dependent variants of the GpuManager.
@@ -1040,6 +1047,7 @@ impl GpuManager::ver {
                 io_mappings: KVec::new(),
                 next_mmio_iova: IOVA_KERN_MMIO_RANGE.start,
                 rtkit <- new_mutex!(None, "rtkit"),
+                sleep_idled: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 event_manager,
                 stats: stats_snap.clone(),
@@ -1700,6 +1708,72 @@ impl Gpu for GpuManager::ver {
             mmu::PROT_FW_SHARED_RW,
             false,
         )?)
+    }
+
+    fn sleep_prepare(&self) -> Result {
+        if self.is_crashed() {
+            dev_warn!(
+                self.dev.as_ref(),
+                "s2r: GPU firmware already crashed before sleep; skipping idle\n"
+            );
+            return Ok(());
+        }
+        let mut guard = self.rtkit.lock();
+        let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        rtk.idle()?;
+        self.sleep_idled.store(true, Ordering::Release);
+        dev_info!(self.dev.as_ref(), "s2r: GPU firmware idled for sleep\n");
+        Ok(())
+    }
+
+    fn sleep_complete(&self, start_cpu: &dyn Fn()) {
+        if !self.sleep_idled.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: Reads a global PM flag word.
+        let real = unsafe { kernel::bindings::pm_resume_via_firmware() };
+        let res = {
+            let mut guard = self.rtkit.lock();
+            if guard.is_none() {
+                Err(ENODEV)
+            } else if !real {
+                guard.as_mut().as_pin_mut().unwrap().wake()
+            } else {
+                guard
+                    .as_mut()
+                    .as_pin_mut()
+                    .unwrap()
+                    .warm_restart()
+                    .and_then(|()| {
+                        start_cpu();
+                        guard.as_mut().as_pin_mut().unwrap().boot()
+                    })
+            }
+        };
+        match res {
+            Ok(()) => {
+                let kick = self.kick_firmware();
+                dev_info!(
+                    self.dev.as_ref(),
+                    "s2r: GPU firmware {} (kick {:?})\n",
+                    if real {
+                        "restarted warm"
+                    } else {
+                        "woken after refused sleep"
+                    },
+                    kick
+                );
+            }
+            Err(e) => {
+                self.crashed.store(true, Ordering::Relaxed);
+                dev_err!(
+                    self.dev.as_ref(),
+                    "s2r: GPU firmware {} failed: {:?}\n",
+                    if real { "warm restart" } else { "wake" },
+                    e
+                );
+            }
+        }
     }
 }
 

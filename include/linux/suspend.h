@@ -186,6 +186,9 @@ static inline void pm_set_dark_wake(void)
 	pm_suspend_global_flags |= PM_SUSPEND_FLAG_DARK_WAKE;
 }
 
+void apple_pcie_s2r_pre_freeze(suspend_state_t state);
+void apple_pcie_s2r_post_thaw(void);
+
 /**
  * pm_suspend_via_firmware - Check if platform firmware will suspend the system.
  *

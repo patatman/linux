@@ -50,6 +50,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _reg: drm::Registration<'bound, AsahiDrmDriver>,
     /// The G17 GPU, whose coprocessors must be stopped when the driver is unbound.
     g17: Option<Arc<g17::Gpu>>,
+    legacy: Option<Arc<dyn gpu::Gpu>>,
+    asc: Option<regs::AscControl<'bound>>,
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     pub(crate) g16: Option<Arc<crate::g16::Gpu>>,
     m3: Option<M3Backend>,
@@ -265,7 +267,9 @@ unsafe fn sleep_data<'a>(dev: *mut bindings::device) -> &'a AsahiPlatformDriverD
     unsafe { &*bindings::dev_get_drvdata(dev).cast() }
 }
 
-/// Runs before any device suspends, so the GPU goes first and work still in flight can finish.
+/// Runs before any device suspends. G17 stops its firmware here, so that GPU goes first and work
+/// still in flight can finish. The legacy GPU's firmware is idled later, in [`sleep_late`], unless
+/// `g14_s2r_idle_late=0` asks for it here.
 unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_int {
     // SAFETY: Reads a global flag word.
     if !unsafe { bindings::pm_suspend_via_firmware() } {
@@ -273,23 +277,52 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
     }
     // SAFETY: Called by the PM core.
     let data = unsafe { sleep_data(dev) };
-    match data.g17.as_ref() {
-        Some(gpu) => kernel::error::from_result(|| gpu.sleep_prepare().map(|_| 0)),
-        None => EBUSY.to_errno(),
+    if let Some(gpu) = data.g17.as_ref() {
+        kernel::error::from_result(|| gpu.sleep_prepare().map(|_| 0))
+    } else if let Some(gpu) = data.legacy.as_ref() {
+        // Idled in suspend_late instead: a sleep cancelled in the device phase then never
+        // touches the firmware, which doesn't come back from an idle with its power kept.
+        if crate::module_parameters::g14_s2r_idle_late.value() != 0 {
+            return 0;
+        }
+        kernel::error::from_result(|| gpu.sleep_prepare().map(|_| 0))
+    } else {
+        EBUSY.to_errno()
     }
 }
 
-/// Runs after every device resumed. Does nothing unless [`sleep_prepare`] stopped the firmware.
+/// Runs after every device's suspend callback: the legacy GPU's firmware is idled here.
+unsafe extern "C" fn sleep_late(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Reads a global flag word.
+    if !unsafe { bindings::pm_suspend_via_firmware() }
+        || crate::module_parameters::g14_s2r_idle_late.value() == 0
+    {
+        return 0;
+    }
+    // SAFETY: Called by the PM core.
+    let data = unsafe { sleep_data(dev) };
+    match data.legacy.as_ref() {
+        Some(gpu) => kernel::error::from_result(|| gpu.sleep_prepare().map(|_| 0)),
+        None => 0,
+    }
+}
+
+/// Runs after every device resumed. Does nothing unless [`sleep_prepare`] or [`sleep_late`]
+/// stopped the firmware.
 unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
     // SAFETY: Called by the PM core.
-    if let Some(gpu) = unsafe { sleep_data(dev) }.g17.as_ref() {
+    let data = unsafe { sleep_data(dev) };
+    if let Some(gpu) = data.g17.as_ref() {
         gpu.sleep_complete();
+    } else if let (Some(gpu), Some(asc)) = (data.legacy.as_ref(), data.asc.as_ref()) {
+        gpu.sleep_complete(&|| asc.start_cpu());
     }
 }
 
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
+    suspend_late: Some(sleep_late),
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }
 });
@@ -377,7 +410,8 @@ impl platform::Driver for AsahiPlatformDriver {
         resources.init_mmio()?;
 
         // Start the coprocessor CPU, so UAT can initialize the handoff
-        regs::Resources::start_cpu(pdev)?;
+        let asc = regs::AscControl::new(pdev)?;
+        asc.start_cpu();
 
         let fwnode = pdev.as_ref().fwnode().ok_or(EIO)?;
         let compat: KVec<u32> = fwnode
@@ -420,6 +454,7 @@ impl platform::Driver for AsahiPlatformDriver {
 
         let stats = gpu.stats_snapshot();
         let debug_stats = gpu.raw_stats_snapshot();
+        let legacy = Some(gpu.clone());
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
 
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
@@ -448,6 +483,8 @@ impl platform::Driver for AsahiPlatformDriver {
             _device: reg.device().into(),
             _reg: reg,
             g17: None,
+            legacy,
+            asc: Some(asc),
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G16)]
             g16: None,
@@ -486,6 +523,8 @@ impl AsahiPlatformDriver {
             _device: reg.device().into(),
             _reg: reg,
             g17: None,
+            legacy: None,
+            asc: None,
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G16)]
             g16: None,
@@ -528,6 +567,8 @@ impl AsahiPlatformDriver {
             _device: reg.device().into(),
             _reg: reg,
             g17: None,
+            legacy: None,
+            asc: None,
             m3: Some(backend),
             raw_dev: core::ptr::null_mut(),
             raw_stats: core::ptr::null_mut(),
@@ -604,6 +645,8 @@ impl AsahiPlatformDriver {
             _device: reg.device().into(),
             _reg: reg,
             g17: Some(gpu),
+            legacy: None,
+            asc: None,
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G16)]
             g16: None,
@@ -651,6 +694,8 @@ impl AsahiPlatformDriver {
             _device: reg.device().into(),
             _reg: reg,
             g17: None,
+            legacy: None,
+            asc: None,
             m3: None,
             #[cfg(CONFIG_DRM_ASAHI_G16)]
             g16: None,
@@ -690,6 +735,8 @@ impl AsahiPlatformDriver {
             _device: reg.device().into(),
             _reg: reg,
             g17: None,
+            legacy: None,
+            asc: None,
             m3: None,
             g16: Some(gpu),
             raw_dev,
@@ -746,6 +793,8 @@ impl AsahiPlatformDriver {
                 _device: reg.device().into(),
                 _reg: reg,
                 g17: None,
+                legacy: None,
+                asc: None,
                 m3: None,
                 #[cfg(CONFIG_DRM_ASAHI_G16)]
                 g16: None,

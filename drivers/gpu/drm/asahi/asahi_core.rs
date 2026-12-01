@@ -232,6 +232,10 @@ module! {
             default: 0,
             description: "G15: admit an unpinned GPU firmware build whose TEXT SHA-256 starts with these 8 bytes (bring-up only)",
         },
+        g14_s2r_idle_late: u32 {
+            default: 1,
+            description: "G14: idle the firmware for a sleep in suspend_late (1) instead of in prepare (0), so a sleep cancelled in the device phase leaves it running",
+        },
         stats_export: u8 {
             default: 1,
             // permissions: 0,

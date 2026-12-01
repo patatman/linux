@@ -4693,14 +4693,13 @@ static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 	dev_info(dcp->dev, "DCP is_main_display: %d\n", result);
 
 	dcp->main_display = result;
+	dcp->active = true;
 
 	connector = dcp->connector;
 	if (connector) {
 		connector->connected = dcp->nr_modes > 0;
 		dcp_queue_hotplug(connector);
 	}
-
-	dcp->active = true;
 	/*
 	 * Desktop 26.x publishes no initial panel level that would register
 	 * the backlight (see iomfb_cb_pr_publish()): the DRM master registers

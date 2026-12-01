@@ -370,6 +370,14 @@ static int suspend_test(int level)
  * hibernation).  Run suspend notifiers, allocate the "suspend" console and
  * freeze processes.
  */
+void __weak apple_pcie_s2r_pre_freeze(suspend_state_t state)
+{
+}
+
+void __weak apple_pcie_s2r_post_thaw(void)
+{
+}
+
 static int suspend_prepare(suspend_state_t state)
 {
 	int error;
@@ -383,6 +391,8 @@ static int suspend_prepare(suspend_state_t state)
 	if (error)
 		goto Restore;
 
+	apple_pcie_s2r_pre_freeze(state);
+
 	filesystems_freeze(filesystem_freeze_enabled);
 	trace_suspend_resume(TPS("freeze_processes"), 0, true);
 	error = suspend_freeze_processes();
@@ -393,6 +403,7 @@ static int suspend_prepare(suspend_state_t state)
 	dpm_save_failed_step(SUSPEND_FREEZE);
 	filesystems_thaw();
 	pm_notifier_call_chain(PM_POST_SUSPEND);
+	apple_pcie_s2r_post_thaw();
  Restore:
 	pm_restore_console();
 	return error;
@@ -584,6 +595,7 @@ static void suspend_finish(void)
 	suspend_thaw_processes();
 	filesystems_thaw();
 	pm_notifier_call_chain(PM_POST_SUSPEND);
+	apple_pcie_s2r_post_thaw();
 	pm_restore_console();
 }
 

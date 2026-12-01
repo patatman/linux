@@ -1955,6 +1955,11 @@ void dcp_hotplug(struct work_struct *work)
 		return;
 	}
 	dcp = platform_get_drvdata(pdev);
+	if (!dcp->active && !dcp->external) {
+		dev_info(dcp->dev, "%s() deferred while internal DCP inactive (connected:%d nr_modes:%u)\n",
+			 __func__, connector->connected, dcp->nr_modes);
+		return;
+	}
 	dev_info(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
 		 connector->connected, READ_ONCE(dcp->mode_state.valid), dcp->nr_modes);
 	if (READ_ONCE(dcp->mode_state.valid))
@@ -2173,7 +2178,8 @@ static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
 		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
 		    READ_ONCE(dcp->desktop->modeset_active))
 			WRITE_ONCE(dcp->desktop->modeset_callback_error, true);
-		if (dcp->fw_compat == DCP_FIRMWARE_H17P ||
+		if (dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+		    dcp->fw_compat == DCP_FIRMWARE_H17P ||
 		    dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
 		    dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
 			if (hdr->out_len)
