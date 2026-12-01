@@ -367,9 +367,12 @@ static unsigned int t6020_resume_wd1_secs = T6020_WDT_RESUME_SECS;
 module_param(t6020_resume_wd1_secs, uint, 0644);
 static bool t6020_no_spmi_notify = true;
 module_param(t6020_no_spmi_notify, bool, 0644);
-/* Skip t6020_held_ps pre-lowering to match Aura 130 0xc16dcb3f (PSCI_S2R_HELD=0) */
-static bool t6020_skip_held_ps = true;
+/* Skip t6020_held_ps pre-lowering (default false so disp0/dispext* power off cleanly) */
+static bool t6020_skip_held_ps;
 module_param(t6020_skip_held_ps, bool, 0644);
+/* C42 / DJ T6030 two-way PMGR parity: raise macOS-ON domains Linux left off/low */
+static bool t6020_raise_on = true;
+module_param(t6020_raise_on, bool, 0644);
 /* ATC0_USB stays on, as macOS has it at its commit (0xff) */
 static bool t6020_keep_atc0_usb;
 module_param(t6020_keep_atc0_usb, bool, 0644);
@@ -1410,6 +1413,37 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 		}
 	}
 
+	/*
+	 * 5b. C42 / DJ T6030 two-way PMGR parity: raise every word macOS has ON at
+	 *     the commit that Linux left off or lowered (two ascending passes so
+	 *     parents precede children). Clears PS_AUTO_ENABLE, sets PS_TARGET to
+	 *     macOS's target, and polls PS_ACTUAL when macOS has actual == target.
+	 */
+	if (READ_ONCE(t6020_raise_on)) {
+		for (pass = 0; pass < 2; pass++) {
+			for (i = 0; i < ARRAY_SIZE(t6020_macos_ps); i++) {
+				void __iomem *b = t->moff[t6020_macos_ps[i].page];
+				u8 mac_lo = t6020_macos_ps[i].val;
+				void __iomem *reg;
+				u32 cur, nv;
+
+				if (!b || !mac_lo)
+					continue;
+				reg = b + t6020_macos_ps[i].off;
+				cur = readl(reg);
+				if ((cur & 0xff) == mac_lo)
+					continue;
+				nv = (cur & ~(PS_TARGET | PS_AUTO_ENABLE)) | (mac_lo & PS_TARGET);
+				writel(nv, reg);
+				if ((mac_lo & 0xf0) == ((mac_lo & 0xf) << 4))
+					readl_poll_timeout_atomic(reg, v,
+								  (v & PS_ACTUAL) == (mac_lo & PS_ACTUAL),
+								  1, 2000);
+			}
+		}
+		dsb(sy);
+	}
+
 	/* 6. Fabric domains: set AUTO_ENABLE on AFNC1_LW2, AFNC2_LW1, and APCIE_GP_SYS (R61P..R61R) */
 	t->fabric_saved[0] = readl(c->ps + T6020_PS_AFNC1_LW2);
 	t->fabric_saved[1] = readl(t->ps_east + T6020_PSE_AFNC2_LW1);
@@ -1544,17 +1578,40 @@ static void t6020_sleep_commit_regs(struct apple_sleep *c)
 			t6020_pmu_spmi_write(t, 0x601c, list + 4, 4);
 			t6020_pmu_spmi_write(t, 0x6020, list + 8, 4);
 		} else if (!READ_ONCE(t6020_observe_ms)) {
-			u32 ioa = readl(t->ps_east + T6020_PSE_AFNC2_IOA);
-			u32 ls = readl(t->ps_east + T6020_PSE_AFNC2_LS);
-			u32 lw1 = readl(t->ps_east + T6020_PSE_AFNC2_LW1);
+			unsigned int n_on = 0;
+			u8 first_on_idx = 0xff, first_on_val = 0xff;
 			u8 flags = (READ_ONCE(t6020_fabric_extra) ? BIT(0) : 0) |
 				   (READ_ONCE(t6020_skip_held_ps) ? BIT(1) : 0) |
-				   (READ_ONCE(t6020_no_spmi_notify) ? BIT(2) : 0);
-			u8 raw[8] = { ioa, ioa >> 24, ls, ls >> 24, lw1, lw1 >> 24,
-				      flags, 0x0d };
+				   (READ_ONCE(t6020_no_spmi_notify) ? BIT(2) : 0) |
+				   (READ_ONCE(t6020_raise_on) ? BIT(3) : 0);
+			u8 raw[8];
+
+			for (k = 0; k < ARRAY_SIZE(t6020_macos_ps); k++) {
+				void __iomem *b = t->moff[t6020_macos_ps[k].page];
+				u8 mac_lo = t6020_macos_ps[k].val, ours;
+
+				if (!b || !mac_lo)
+					continue;
+				ours = readl(b + t6020_macos_ps[k].off);
+				if (ours == mac_lo)
+					continue;
+				if (!n_on) {
+					first_on_idx = k;
+					first_on_val = ours;
+				}
+				n_on++;
+			}
+			raw[0] = min(n_on, 255U);
+			raw[1] = first_on_idx;
+			raw[2] = first_on_val;
+			raw[3] = 0x05;
+			raw[4] = (u8)readl(t->ps_east + T6020_PSE_AFNC2_IOA);
+			raw[5] = (u8)readl(t->ps_east + T6020_PSE_AFNC2_LW1);
+			raw[6] = flags;
+			raw[7] = 0x0d;
 
 			t6020_pmu_spmi_write(t, 0x6018, idx, 4);
-			/* 0x601c: AFNC2 IOA, LS, LW1 power words (bits 7:0, 31:24), flags, 0x0d */
+			/* 0x601c: n_on, first_on_idx, first_on_val, 0x05 | 0x6020: afnc2_ioa, afnc2_lw1, flags, 0x0d */
 			t6020_pmu_spmi_write(t, 0x601c, raw, 4);
 			t6020_pmu_spmi_write(t, 0x6020, raw + 4, 4);
 		}

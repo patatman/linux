@@ -226,7 +226,11 @@ static int apple_pmp_suspend_late(struct device *dev)
 	guard(mutex)(&pmp_lock);
 	if (pmp_device != dev || pmp_asleep)
 		return 0;
-	at_commit = apple_pmp_commit_available(dev);
+	/*
+	 * Defer stopping the PMP only when a sleep commit stage will actually run;
+	 * on a PSCI firmware sleep with apple-sleep unbound, stop it in suspend_late.
+	 */
+	at_commit = apple_sleep_commit_stops_coprocs() && apple_pmp_commit_available(dev);
 	/* Idled any earlier, a refusal after it would leave it stopped. */
 	if (!at_commit && apple_sleep_commit_stops_coprocs()) {
 		dev_err(dev, "no stop at the sleep's commit: refusing the sleep\n");
